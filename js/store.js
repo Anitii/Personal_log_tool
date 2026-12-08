@@ -1,5 +1,5 @@
 // App state: one normalized document, persisted to localStorage, shared by every view.
-import { DATA_VERSION, addDays, defaultState, makeSub, makeTask, merge, normalize, sameDocument, statusOf, todayStr } from './core.js';
+import { DATA_VERSION, addDays, defaultState, makeSub, makeTask, merge, normalize, sameDocument, setDone, statusOf, todayStr } from './core.js';
 import { toast } from './ui.js';
 
 const DATA_KEY = 'dg.data.v1';
@@ -191,6 +191,14 @@ export function touch(task) {
   task.updatedAt = Date.now();
 }
 
+// Checking a task off finishes and archives it in one go (the toast offers 復原);
+// unchecking brings it back onto the lists.
+export function completeTask(task, done) {
+  setDone(task, done);
+  task.archivedAt = done ? Date.now() : 0;
+  touch(task);
+}
+
 export function addTask(fields) {
   return commit((s) => {
     const t = makeTask(fields);
@@ -223,6 +231,14 @@ export function blockInfo(b) {
     color: b.color || taskColor(t) || '',
     task: t,
   };
+}
+
+// Time blocks split into work and leisure (a block of a 休閒 task), for the time totals.
+export function splitLeisure(blocks) {
+  const work = [];
+  const leisure = [];
+  for (const b of blocks) (blockInfo(b).task?.leisure ? leisure : work).push(b);
+  return { work, leisure };
 }
 
 export function deleteTask(id, { silent } = {}) {

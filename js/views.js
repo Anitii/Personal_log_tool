@@ -3,12 +3,12 @@ import {
   DAY_MINUTES, DEFAULT_STATUS_COLORS, FREE_BLOCK_COLOR, PALETTE, STATUS, WEEKDAYS, addDays, blocksOn, deferTask, fitParentToSubs, fmtDuration,
   allSubsDone, fmtMinute, fmtRange, fromDay, inkOn, isActiveOn, isDone, isImportant, makeSub, mondayOf, moveProject, newId, normalize, percent, plannedMinutes, setDone,
   isSubOverdue, occursOn, repeatLabel, statusOf, subDoneOn, subStatusOf, subsForDay, tasksForDay, toCSV, toDay, todayStr, toggleFocusDay,
-  toggleSubOn, weekNumber, weekdayIdx, makeProject,
+  toggleSubOn, weekNumber, weekdayIdx, makeProject, toggleSubDone, leafSubs,
 } from './core.js';
 import { plainPreview } from './markdown.js';
 import {
   addTask, blockInfo, commit, diaryBody, focusDate, getProject, getTask, liveTasks, loadSample, prefs, replaceAll, saveDiary, setPref, state, touch,
-  visibleTasks,
+  visibleTasks, completeTask, splitLeisure,
 } from './store.js';
 import { connect, disconnect, syncNow, syncStatus } from './sync.js';
 import { actions, changes, colorRowHTML, download, enters, esc, icon, inputs, toast } from './ui.js';
@@ -90,22 +90,29 @@ export function stripHTML(blocks, now, act) {
 }
 
 // A repeating subtask is checked off for one day (`iso`) when it happens that day.
-export function subRow(t, s, today, iso = today) {
+// A second-level subtask shown without its parent (on a day's list, say) names the parent.
+export function parentHint(t, s, shown) {
+  if (!s.parent || (shown && shown.has(s.parent))) return '';
+  const p = t.subtasks.find((x) => x.id === s.parent);
+  return p ? `<span class="parent-hint">${esc(p.title || '未命名子任務')} ›</span> ` : '';
+}
+
+export function subRow(t, s, today, iso = today, shown = null) {
   const daily = !!s.repeat && occursOn(s, iso, t);
   const done = daily ? subDoneOn(s, iso) : s.done;
   const st = subStatusOf(s, today, t);
   const overdue = isSubOverdue(s, today);
-  const chip = s.repeat ? repeatLabel(s) : overdue ? `逾期｜${fmtRange(s.start, s.end)}` : fmtRange(s.start, s.end);
-  return `<div class="row sub ${done ? 'is-done' : ''}">
+  const chip = s.repeat ? repeatLabel(s) : fmtRange(s.start, s.end); // overdue shows as a red date
+  return `<div class="row sub ${done ? 'is-done' : ''} ${s.parent ? 'lvl2' : ''}">
     <button type="button" class="check small ${done ? 'on' : ''}" data-act="toggle-sub" data-id="${esc(t.id)}" data-sub="${esc(s.id)}" ${daily ? `data-date="${esc(iso)}"` : ''} role="checkbox" aria-checked="${done}" aria-label="完成子任務：${esc(s.title)}"></button>
     <button type="button" class="row-main" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}">
-      <span class="row-title">${s.repeat ? `<span class="repeat-mark" aria-label="重複">↻</span> ` : ''}${esc(s.title) || '<em>未命名子任務</em>'}</span>
+      <span class="row-title">${parentHint(t, s, shown)}${s.repeat ? `<span class="repeat-mark" aria-label="重複">↻</span> ` : ''}${esc(s.title) || '<em>未命名子任務</em>'}</span>
     </button>
     <span class="date-chip ${st === 'late' || overdue ? 'late' : ''}">${esc(chip)}</span>
   </div>`;
 }
 
-export function taskRow(t, today, { subs = t.subtasks, expandable = true, showAdd = false, star = null, meta = '' } = {}) {
+export function taskRow(t, today, { subs = t.subtasks.filter((x) => !x.done), expandable = true, showAdd = false, star = null, meta = '' } = {}) {
   const st = statusOf(t, today);
   const pct = percent(t);
   const project = getProject(t.projectId);
@@ -120,7 +127,7 @@ export function taskRow(t, today, { subs = t.subtasks, expandable = true, showAd
         <span class="row-meta">
           ${project ? `<span class="meta-project"><i class="dot" style="background:${esc(project.color)}"></i>${esc(project.name)}</span>` : ''}
           <span class="${st === 'late' ? 'text-late' : ''}">${esc(fmtRange(t.start, t.end))}</span>
-          ${count ? `<span>${t.subtasks.filter((s) => s.done).length}/${count} 子任務</span>` : ''}
+          ${count ? `<span>${leafSubs(t).filter((s) => s.done).length}/${leafSubs(t).length} 子任務</span>` : ''}
           ${t.notes ? `<span class="meta-ic" aria-label="有備註">${icon.note}</span>` : ''}
           ${meta}
         </span>
@@ -132,11 +139,68 @@ export function taskRow(t, today, { subs = t.subtasks, expandable = true, showAd
       ${expandable ? `<button type="button" class="disclose ${expanded ? 'open' : ''}" data-act="toggle-expand" data-id="${esc(t.id)}" aria-expanded="${expanded}" aria-label="${expanded ? '收合子任務' : '展開子任務'}">${icon.chevR}</button>` : ''}
     </div>
     ${open ? `<div class="subs">
-      ${subs.map((s) => subRow(t, s, today)).join('')}
+      ${subs.map((s) => subRow(t, s, today, today, new Set(subs.map((x) => x.id)))).join('')}
       ${showAdd || expandable ? `<div class="row sub add-sub"><span class="add-mark">${icon.plus}</span>
         <input type="text" class="bare" placeholder="新增子任務" enterkeyhint="done" data-enter="quick-sub" data-id="${esc(t.id)}" data-keep="sub-${esc(t.id)}" aria-label="新增子任務"></div>` : ''}
     </div>` : ''}
   </div>`;
+}
+
+/* ---------- Task list as a table ----------
+   One line per task, left to right: check, name, dates, status, completion. The columns keep
+   one width and alignment down the page (see .claude/skills/ui-ux-foundations). */
+
+export const TASK_COLS_HEAD = `<div class="tl-head" aria-hidden="true"><span></span><span>任務</span><span>時間</span><span class="r">子任務</span><span class="c">狀態</span><span class="c">完成</span><span></span></div>`;
+
+// Options: `subs` to show (default: the open ones), `open` true to always show them (no
+// disclosure), `meta` a line under the name, `extra` buttons beside the name, `star` a day,
+// `lead` a badge before the name, `trail` text that takes the place of count, status and ring.
+export function taskLine(t, today, { subs = null, open = null, meta = '', extra = '', star = null, lead = '', trail = '' } = {}) {
+  const st = statusOf(t, today);
+  const pct = isDone(t) ? 100 : percent(t);
+  const leaves = leafSubs(t);
+  const doneLeaves = leaves.filter((s) => s.done).length;
+  const shownSubs = subs ?? t.subtasks.filter((x) => !x.done);
+  const forced = open !== null;
+  const expanded = forced ? open && shownSubs.length > 0 : !!prefs.expanded[t.id];
+  const late = st === 'late';
+  const range = fmtRange(t.start, t.end);
+  const color = t.color || getProject(t.projectId)?.color || 'var(--label3)';
+  const disclose = forced
+    ? '<span></span>'
+    : `<button type="button" class="disclose ${expanded ? 'open' : ''}" data-act="toggle-expand" data-id="${esc(t.id)}" aria-expanded="${expanded}" aria-label="${expanded ? '收合子任務' : '展開子任務'}">${icon.chevR}</button>`;
+  return `<div class="task-group tl" style="--pc:${esc(color)}">
+    <div class="tl-row ${st === 'done' ? 'is-done' : ''}">
+      <button type="button" class="check ${st === 'done' ? 'on' : ''}" data-act="toggle-task" data-id="${esc(t.id)}" role="checkbox" aria-checked="${st === 'done'}" aria-label="完成：${esc(t.title)}"></button>
+      <div class="tl-name">
+        <button type="button" class="tl-open" data-act="open-task" data-id="${esc(t.id)}">
+          <span class="tl-title">${lead}${t.priority ? `<b class="prio">${PRIORITY_MARK[t.priority]}</b> ` : ''}${esc(t.title) || '<em>未命名任務</em>'}${t.leisure ? ' <span class="tl-tag">休閒</span>' : ''}${t.notes ? ` <span class="meta-ic" aria-label="有備註">${icon.note}</span>` : ''}</span>
+          <small class="tl-sub"><span class="${late ? 'text-late' : ''}">${esc(range)}</span> · ${esc(STATUS[st].label)}</small>
+          ${meta ? `<small class="tl-meta">${meta}</small>` : ''}
+        </button>
+        ${star ? starButton(t, star) : ''}${extra ? `<span class="tl-extra">${extra}</span>` : ''}
+      </div>
+      <span class="tl-time ${late ? 'text-late' : ''}">${esc(range)}</span>
+      ${trail ? `<span class="tl-trail">${trail}</span>` : `
+      <span class="tl-count" title="已完成的子任務">${leaves.length ? `${doneLeaves}/${leaves.length}` : ''}</span>
+      <span class="tl-status"><span class="pill s-${STATUS[st].cls}">${esc(STATUS[st].label)}</span></span>
+      <span class="ring-wrap tl-ring" title="完成 ${pct}%">${ring(pct, STATUS[st].cls)}<span class="ring-num">${pct}</span></span>`}
+      ${disclose}
+    </div>
+    ${expanded ? `<div class="subs">
+      ${shownSubs.map((s) => subRow(t, s, today, today, new Set(shownSubs.map((x) => x.id)))).join('')}
+      ${forced ? '' : `<div class="row sub add-sub"><span class="add-mark">${icon.plus}</span>
+        <input type="text" class="bare" placeholder="新增子任務" enterkeyhint="done" data-enter="quick-sub" data-id="${esc(t.id)}" data-keep="sub-${esc(t.id)}" aria-label="新增子任務"></div>`}
+    </div>` : ''}
+  </div>`;
+}
+
+// A group: a compact label, then its card. Each task carries its project's color line on the left.
+export function taskBlock({ title, count, project = '' }, rows) {
+  const label = project
+    ? `<button type="button" class="tg-name" data-act="open-project" data-id="${esc(project)}" title="開啟專案頁">${title}${icon.chevR}</button>`
+    : `<span class="tg-name">${title}</span>`;
+  return `<section class="tg"><div class="tg-label">${label}<span class="tg-count">${count}</span></div><div class="card">${rows}</div></section>`;
 }
 
 function group(title, body, extra = '') {
@@ -147,43 +211,50 @@ function group(title, body, extra = '') {
 
 const daysBetween = (from, to) => toDay(to) - toDay(from);
 
+// The day at a glance: what is on now (or next), a button to plan, the day's strip, and three
+// numbers. Leisure blocks are shown but not counted as work.
 function nowCard(today, blocks, minute) {
   const current = blocks.find((b) => b.start <= minute && minute < b.end);
   const next = blocks.find((b) => b.start > minute);
-  const tasksLeft = tasksForDay(state, today, today);
+  const tasksLeft = tasksForDay(state, today, today).filter((t) => !t.leisure);
   const unplaced = tasksLeft.filter((t) => !blocks.some((b) => b.taskId === t.id)).length;
-  const planned = plannedMinutes(blocks);
+  const { work, leisure } = splitLeisure(blocks);
+  const planned = plannedMinutes(work);
+  const leisureMin = plannedMinutes(leisure);
 
-  let headline;
+  let label;
+  let title;
+  let meta = '';
+  let bar = '';
   if (current) {
-    const left = current.end - minute;
     const pct = ((minute - current.start) / (current.end - current.start)) * 100;
-    headline = `<small class="now-label">現在</small>
-      <h2 class="now-title">${esc(blockInfo(current).title)}</h2>
-      <p class="now-meta">${fmtMinute(current.start)}–${fmtMinute(current.end)}｜還有 ${esc(fmtDuration(left))}</p>
-      <div class="now-bar"><i style="width:${pct}%"></i></div>`;
+    label = '現在';
+    title = blockInfo(current).title;
+    meta = `${fmtMinute(current.start)}–${fmtMinute(current.end)}｜還有 ${fmtDuration(current.end - minute)}${next ? `｜接著 ${fmtMinute(next.start)} ${blockInfo(next).title}` : ''}`;
+    bar = `<div class="now-bar"><i style="width:${pct}%"></i></div>`;
   } else if (next) {
-    headline = `<small class="now-label">下一段</small>
-      <h2 class="now-title">${esc(blockInfo(next).title)}</h2>
-      <p class="now-meta">${fmtMinute(next.start)} 開始｜再過 ${esc(fmtDuration(next.start - minute))}</p>`;
+    label = '下一段';
+    title = blockInfo(next).title;
+    meta = `${fmtMinute(next.start)} 開始｜再過 ${fmtDuration(next.start - minute)}`;
   } else if (blocks.length) {
-    headline = `<small class="now-label">今天的時間表</small>
-      <h2 class="now-title">排定的時段都過了</h2>
-      <p class="now-meta">可以寫點日記，收個尾。</p>`;
+    label = '今天的時間表';
+    title = '排定的時段都過了';
   } else {
-    headline = `<small class="now-label">今天的時間表</small>
-      <h2 class="now-title">${tasksLeft.length ? `有 ${tasksLeft.length} 件事，還沒排時間` : '今天還沒有安排'}</h2>
-      <p class="now-meta">把任務拉進 10 分鐘時間表，不會改動週、月計畫。</p>`;
+    label = '今天的時間表';
+    title = tasksLeft.length ? '還沒排時間' : '今天沒有安排';
   }
-  const after = current && next
-    ? `<p class="now-next">接著 ${fmtMinute(next.start)} ${esc(blockInfo(next).title)}</p>`
-    : '';
+  const stat = (value, name, cls = '') => `<span class="now-stat ${cls}"><b>${esc(value)}</b><small>${name}</small></span>`;
   return `<section class="card now-card">
-    <div class="now-main">${headline}${after}</div>
-    ${stripHTML(blocks, minute, 'go-day')}
-    <div class="now-foot">
-      <span>已排 ${esc(fmtDuration(planned))}${unplaced ? `｜${unplaced} 件未排` : ''}</span>
+    <div class="now-top">
+      <div class="now-main"><small class="now-label">${esc(label)}</small><h2 class="now-title">${esc(title)}</h2>${meta ? `<p class="now-meta">${esc(meta)}</p>` : ''}</div>
       <button type="button" class="btn small" data-act="go-day">排時間</button>
+    </div>
+    ${bar}
+    ${stripHTML(blocks, minute, 'go-day')}
+    <div class="now-stats">
+      ${stat(fmtDuration(planned), '已排')}
+      ${stat(String(unplaced), '件未排', unplaced ? 'warn' : '')}
+      ${leisureMin ? stat(fmtDuration(leisureMin), '休閒', 'quiet') : ''}
     </div>
   </section>`;
 }
@@ -191,7 +262,7 @@ function nowCard(today, blocks, minute) {
 function weekCard(today) {
   const day = toDay(today);
   const monday = mondayOf(day);
-  const open = liveTasks().filter((t) => !isDone(t));
+  const open = liveTasks().filter((t) => !isDone(t) && !t.leisure); // leisure isn't load
   const loads = Array.from({ length: 7 }, (_, i) => {
     const iso = fromDay(monday + i);
     return { iso, i, active: open.filter((t) => isActiveOn(t, iso)).length, due: open.filter((t) => t.end === iso).length };
@@ -219,31 +290,19 @@ function overdueCard(today) {
   const late = liveTasks().filter((t) => statusOf(t, today) === 'late').sort((a, b) => a.end.localeCompare(b.end));
   const nodate = liveTasks().filter((t) => ['nodate', 'bad'].includes(statusOf(t, today)));
   if (!late.length && !nodate.length) return '';
-  const lateRows = late.map((t) => `<div class="row triage">
-      <button type="button" class="check" data-act="toggle-task" data-id="${esc(t.id)}" role="checkbox" aria-checked="false" aria-label="完成：${esc(t.title)}"></button>
-      <button type="button" class="row-main" data-act="open-task" data-id="${esc(t.id)}">
-        <span class="row-title">${esc(t.title) || '<em>未命名任務</em>'}</span>
-        <span class="row-meta"><span class="text-late">逾期 ${daysBetween(t.end, today)} 天</span></span>
-      </button>
-      <div class="triage-actions">
-        <button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="today">改今天</button>
-        <button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="tomorrow">改明天</button>
-      </div>
-    </div>${lateSubs(t, today)}`).join('');
-  const nodateRows = nodate.map((t) => `<div class="row triage">
-      <span class="triage-gap"></span>
-      <button type="button" class="row-main" data-act="open-task" data-id="${esc(t.id)}">
-        <span class="row-title">${esc(t.title) || '<em>未命名任務</em>'}</span>
-        <span class="row-meta"><span>${esc(STATUS[statusOf(t, today)].label)}</span></span>
-      </button>
-      <div class="triage-actions"><button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="today">排今天</button></div>
-    </div>`).join('');
-  return group('<span class="text-late">需要處理</span>', lateRows + nodateRows, `<span class="group-count">${late.length + nodate.length}</span>`);
-}
-
-function lateSubs(t, today) {
-  const subs = t.subtasks.filter((s) => isSubOverdue(s, today));
-  return subs.length ? `<div class="subs">${subs.map((s) => subRow(t, s, today)).join('')}</div>` : '';
+  const lateRows = late.map((t) => taskLine(t, today, {
+    subs: t.subtasks.filter((s) => isSubOverdue(s, today)),
+    open: true,
+    meta: `<span class="text-late">逾期 ${daysBetween(t.end, today)} 天</span>`,
+    extra: `<button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="today">改今天</button>
+      <button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="tomorrow">改明天</button>`,
+  })).join('');
+  const nodateRows = nodate.map((t) => taskLine(t, today, {
+    subs: [], open: true,
+    extra: `<button type="button" class="btn small" data-act="defer-task" data-id="${esc(t.id)}" data-to="today">排今天</button>`,
+  })).join('');
+  return `<section class="tg"><div class="tg-label"><span class="tg-name text-late">需要處理</span><span class="tg-count">${late.length + nodate.length}</span></div>
+    <div class="card tl-wrap">${lateRows}${nodateRows}</div></section>`;
 }
 
 function soonCard(today) {
@@ -252,15 +311,12 @@ function soonCard(today) {
     .filter((t) => !isDone(t) && t.end && t.end > today && t.end <= limit && t.start && t.start <= t.end)
     .sort((a, b) => a.end.localeCompare(b.end));
   if (!soon.length) return '';
-  const rows = soon.map((t) => {
-    const project = getProject(t.projectId);
-    return `<button type="button" class="row soon-row" data-act="open-task" data-id="${esc(t.id)}">
-      <span class="d-count">D-${daysBetween(today, t.end)}</span>
-      <span class="soon-title">${project ? `<i class="dot" style="background:${esc(project.color)}"></i>` : ''}${esc(t.title) || '<em>未命名任務</em>'}</span>
-      <span class="date-chip">${esc(fmtRange(t.end, t.end))}</span>
-    </button>`;
-  }).join('');
-  return group('即將到期', rows);
+  const rows = soon.map((t) => taskLine(t, today, {
+    lead: `<b class="d-badge">D-${daysBetween(today, t.end)}</b>`,
+    trail: `<span class="tl-due">${esc(fmtRange(t.end, t.end))}</span>`,
+  })).join('');
+  return `<section class="tg"><div class="tg-label"><span class="tg-name">即將到期</span><span class="tg-count">${soon.length}</span></div>
+    <div class="card tl-wrap">${rows}</div></section>`;
 }
 
 function diaryCard(today) {
@@ -287,21 +343,22 @@ export function renderToday() {
   const activeSubs = (t) => subsForDay(t, today, today);
   const planned = (t) => {
     const total = plannedMinutes(blocks.filter((b) => b.taskId === t.id));
-    return total ? `<span>已排 ${esc(fmtDuration(total))}</span>` : '';
+    return total ? `已排 ${esc(fmtDuration(total))}` : '';
   };
   const focusList = liveTasks()
     .filter((t) => !isDone(t) && (isActiveOn(t, today) || (t.end >= today && t.subtasks.some((s) => isSubOverdue(s, today)))))
     .sort((a, b) => Number(isImportant(b, today)) - Number(isImportant(a, today)) || a.end.localeCompare(b.end) || a.order - b.order);
   const dueLabel = (t) => (t.end === today ? '<span class="text-late">今天到期</span>' : '');
-  const rows = focusList.map((t) =>
-    taskRow(t, today, { subs: activeSubs(t), expandable: false, star: today, meta: `${dueLabel(t)}${planned(t)}` })).join('');
+  const rows = focusList.map((t) => taskLine(t, today, {
+    subs: activeSubs(t), open: true, star: today, meta: [dueLabel(t), planned(t)].filter(Boolean).join(' · '),
+  })).join('');
 
   const quick = `<div class="quick-add flat">
     <span class="add-mark">${icon.plus}</span>
     <input type="text" class="bare" placeholder="新增今天的任務，按 Enter" enterkeyhint="done" data-enter="quick-today" data-keep="today-add" aria-label="新增今天的任務">
   </div>`;
-  const todayCard = `<section class="group"><h2 class="group-head">今天要做<span class="group-count">${focusList.length}</span></h2>
-    <div class="card">${rows}${quick}</div>
+  const todayCard = `<section class="tg"><div class="tg-label"><span class="tg-name">今天要做</span><span class="tg-count">${focusList.length}</span></div>
+    <div class="card tl-wrap">${rows}${quick}</div>
     ${focusList.length ? '<p class="group-foot">點星號標出今天最重要的事，它會排到最上面，也會在月曆上突顯。</p>' : ''}
   </section>`;
 
@@ -331,7 +388,7 @@ export function renderTasks() {
   let groups;
   if (prefs.group === 'status') {
     groups = ['late', 'doing', 'todo', 'nodate', 'bad', 'done']
-      .map((k) => ({ title: STATUS[k].label, items: list.filter((t) => statusOf(t, today) === k) }));
+      .map((k) => ({ title: STATUS[k].label, color: k === 'late' ? 'var(--s-late)' : k === 'doing' ? 'var(--s-doing)' : k === 'done' ? 'var(--s-done)' : 'var(--s-todo)', items: list.filter((t) => statusOf(t, today) === k) }));
   } else if (prefs.group === 'date') {
     const sorted = [...list].sort((a, b) => (a.start || '9999').localeCompare(b.start || '9999'));
     const byWeek = new Map();
@@ -343,7 +400,7 @@ export function renderTasks() {
     groups = [...byWeek].map(([title, items]) => ({ title, items }));
   } else {
     groups = state.projects.map((p) => ({
-      title: `<button type="button" class="group-link" data-act="open-project" data-id="${esc(p.id)}" title="開啟專案頁"><i class="dot" style="background:${esc(p.color)}"></i>${esc(p.name)}${icon.chevR}</button>`,
+      title: esc(p.name), color: p.color, project: p.id,
       items: list.filter((t) => t.projectId === p.id),
     }));
     groups.push({ title: '未分類', items: list.filter((t) => !t.projectId || !getProject(t.projectId)) });
@@ -352,8 +409,10 @@ export function renderTasks() {
   const seg = [['project', '專案'], ['status', '狀態'], ['date', '週次']].map(([k, label]) =>
     `<button type="button" class="${prefs.group === k ? 'on' : ''}" data-act="set-group" data-v="${k}" aria-pressed="${prefs.group === k}">${label}</button>`).join('');
 
-  const body = groups.filter((g) => g.items.length).map((g) =>
-    group(g.title, g.items.map((t) => taskRow(t, today)).join(''), `<span class="group-count">${g.items.length}</span>`)).join('');
+  const shown = groups.filter((g) => g.items.length);
+  const body = shown.length
+    ? `<div class="tl-wrap">${TASK_COLS_HEAD}${shown.map((g) => taskBlock({ ...g, count: g.items.length }, g.items.map((t) => taskLine(t, today)).join(''))).join('')}</div>`
+    : '';
 
   const doneCount = list.filter((t) => statusOf(t, today) === 'done').length;
   const archived = visibleTasks(today, { archived: true }).filter((t) => t.archivedAt)
@@ -516,10 +575,7 @@ export function refreshSyncLine() {
 export function offerFinish(t) {
   if (!t || isDone(t) || !allSubsDone(t)) return;
   toast(`「${t.title || '未命名任務'}」的子任務都完成了`, () => {
-    commit(() => {
-      setDone(t, true);
-      touch(t);
-    }, { undo: `已完成「${t.title || '未命名任務'}」` });
+    commit(() => completeTask(t, true), { undo: `已完成並封存「${t.title || '未命名任務'}」` });
   }, '標為完成');
 }
 
@@ -534,10 +590,7 @@ Object.assign(actions, {
   'toggle-task': (el) => {
     const t = getTask(el.dataset.id);
     const done = !isDone(t);
-    commit(() => {
-      setDone(t, done);
-      touch(t);
-    }, done ? { undo: `已完成「${t.title || '未命名任務'}」`, also: { label: '封存', fn: () => archiveTask(t.id) } } : {});
+    commit(() => completeTask(t, done), done ? { undo: `已完成並封存「${t.title || '未命名任務'}」` } : {});
   },
   'archive-task': (el) => archiveTask(el.dataset.id),
   'unarchive-task': (el) => {
@@ -570,11 +623,11 @@ Object.assign(actions, {
     const t = getTask(el.dataset.id);
     const s = t?.subtasks.find((x) => x.id === el.dataset.sub);
     if (!s) return;
+    const wasDone = el.dataset.date && s.repeat ? false : s.done;
     commit(() => {
-      if (el.dataset.date) toggleSubOn(s, el.dataset.date);
-      else s.done = !s.done;
+      toggleSubDone(t, s, el.dataset.date || null);
       touch(t);
-    });
+    }, !wasDone ? { undo: `已完成「${s.title || '未命名子任務'}」` } : {});
     offerFinish(t);
   },
   'toggle-expand': (el) => {

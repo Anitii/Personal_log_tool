@@ -3,7 +3,7 @@
 // category (its color, its importance); a task without them is drawn as itself.
 import {
   FREE_BLOCK_COLOR, WEEKDAYS, fmtMD, fmtRange, fromDay, inkOn, isActiveOn, isDone, isImportant, layoutWeek, mondayOf, occursOn,
-  subDoneOn, subFraction, subsForDay, toDay, todayStr, toggleFocusDay, toggleSubOn, weekNumber, weekdayIdx,
+  subDoneOn, subFraction, subsForDay, toDay, todayStr, toggleFocusDay, toggleSubOn, weekNumber, weekdayIdx, toggleSubDone, subChildren,
 } from './core.js';
 import { onPinch } from './pinch.js';
 import { addTask, commit, focusDate, getTask, prefs, setPref, state, taskColor, touch, visibleTasks } from './store.js';
@@ -84,7 +84,9 @@ function calItems(tasks) {
   for (const t of tasks) {
     const color = taskColor(t) || FREE_BLOCK_COLOR;
     const common = { cat: t, color, priority: t.priority, focusDays: t.focusDays, archived: !!t.archivedAt };
-    const subs = t.subtasks.filter((s) => (s.repeat ? dated(s.start || t.start, s.end || t.end) : dated(s.start, s.end)));
+    // A first-level item whose children carry their own dates is drawn as those children.
+    const subs = t.subtasks.filter((s) => !s.done && (s.repeat ? dated(s.start || t.start, s.end || t.end) : dated(s.start, s.end))
+      && !subChildren(t, s.id).some((c) => dated(c.start, c.end)));
     if (subs.length) {
       subs.forEach((s, i) => out.push({
         ...common,
@@ -203,7 +205,7 @@ export function renderCalendar(main) {
   calendar.rowH = rowH;
   const first = calendar.from;
   const last = first + calendar.weeks * 7 - 1;
-  const items = calItems(visibleTasks(today, { archived: true })); // the calendar is also the record of what happened
+  const items = calItems(visibleTasks(today)); // finished work is archived, and leaves the page
   gcalEnsure(fromDay(calendar.top), fromDay(calendar.top + ROWS[span()] * 7 + 6));
 
   const weekRows = Array.from({ length: calendar.weeks }, (_, i) => weekHTML(first + i * 7, items, today, lanes, rowH)).join('');
@@ -282,16 +284,16 @@ function dayPanel(iso) {
   const day = toDay(iso);
   const today = todayStr();
   const list = state.tasks
-    .filter((t) => isActiveOn(t, iso))
+    .filter((t) => !t.archivedAt && isActiveOn(t, iso))
     .sort((a, b) => Number(isImportant(b, iso)) - Number(isImportant(a, iso)) || a.order - b.order);
   const rows = list.map((t) => {
     const important = isImportant(t, iso);
     const color = taskColor(t) || FREE_BLOCK_COLOR;
-    const subs = subsForDay(t, iso, today, { withDone: true }).filter((s) => s.start || s.repeat);
+    const subs = subsForDay(t, iso, today).filter((s) => s.start || s.repeat);
     const subRows = subs.map((s) => {
       const daily = !!s.repeat && occursOn(s, iso, t);
       const done = daily ? subDoneOn(s, iso) : s.done;
-      return `<div class="row day-sub ${done ? 'is-done' : ''}">
+      return `<div class="row day-sub ${s.parent ? 'lvl2' : ''} ${done ? 'is-done' : ''}">
         <button type="button" class="check small ${done ? 'on' : ''}" data-act="cal-sub" data-id="${esc(t.id)}" data-sub="${esc(s.id)}" data-date="${iso}" ${daily ? 'data-daily="1"' : ''} role="checkbox" aria-checked="${done}" aria-label="完成：${esc(s.title)}"></button>
         <button type="button" class="row-main" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}">
           <span class="row-title">${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}</span>
@@ -354,11 +356,11 @@ Object.assign(actions, {
     const t = getTask(el.dataset.id);
     const s = t?.subtasks.find((x) => x.id === el.dataset.sub);
     if (!s) return;
+    const wasDone = s.repeat ? false : s.done;
     commit(() => {
-      if (el.dataset.daily) toggleSubOn(s, el.dataset.date);
-      else s.done = !s.done;
+      toggleSubDone(t, s, el.dataset.date);
       touch(t);
-    });
+    }, !wasDone ? { undo: `已完成「${s.title || '未命名子任務'}」` } : {});
     dayPanel(el.dataset.date);
     offerFinish(t);
   },

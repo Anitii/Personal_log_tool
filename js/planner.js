@@ -1,15 +1,16 @@
-// Day view: the 10-minute table plus a whole-day timeline. Everything here writes to
-// state.blocks only. A task's own dates, status and progress are never touched, which is why
-// rearranging today leaves the week and month plans exactly as they were.
+// Day view: the 10-minute table plus a whole-day timeline. Arranging time writes to
+// state.blocks only, so rearranging a day leaves the Gantt and the calendar as they were.
+// The one exception is pulling another day's work in, which (on purpose) adds a subtask dated
+// this day to that task.
 import {
   DAY_MINUTES, FREE_BLOCK_COLOR, SLOT, WEEKDAYS, addDays, assignLanes, blockSegments, blocksOn, fmtDuration, fmtMinute,
   fitParentToSubs, inkOn, isImportant, isSubOverdue, makeBlock, makeSub, makeTask, parseMinute, percent, plannedMinutes, setDone, snapMinute,
-  subsForDay, tasksForDay, toDay, todayStr, weekNumber, weekdayIdx, isDone
+  subsForDay, tasksForDay, toDay, todayStr, weekNumber, weekdayIdx, isDone, fmtMD, fmtRange, hasChildren, insertSub,
 } from './core.js';
-import { blockInfo, commit, focusDate, getProject, getTask, state, taskColor, touch, prefs, setPref } from './store.js';
+import { blockInfo, commit, focusDate, getProject, getTask, state, taskColor, touch, prefs, setPref, completeTask, splitLeisure } from './store.js';
 import { actions, changes, colorRowHTML, enters, esc, icon, inputs, resetters, resizers, toast } from './ui.js';
 import { closeSheet, openPanel } from './sheet.js';
-import { headerHTML, planSegHTML, stripHTML } from './views.js';
+import { headerHTML, parentHint, planSegHTML, stripHTML } from './views.js';
 import { gantt } from './gantt.js';
 import { gcalBarHTML, gcalConnected, gcalCreate, gcalDraggable, gcalEnsure, gcalEventsOn, gcalMove } from './gcal.js';
 
@@ -87,11 +88,12 @@ function trayRow(t, iso, today, minutes) {
   const important = isImportant(t, iso);
   const late = t.end < today;
   const subs = subsForDay(t, iso, today);
+  const shown = new Set(subs.map((x) => x.id));
   const subRows = subs.map((s) => {
     const on = planner.brush?.subId === s.id;
     const overdue = isSubOverdue(s, today);
-    return `<div class="tray-row sub ${on ? 'armed' : ''}" data-tray data-id="${esc(t.id)}" data-sub="${esc(s.id)}" data-act="dp-arm" role="button" tabindex="0">
-      <i class="dot" style="background:${esc(color)}"></i><span class="tray-title">${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}</span>
+    return `<div class="tray-row sub ${s.parent ? 'lvl2' : ''} ${on ? 'armed' : ''}" data-tray data-id="${esc(t.id)}" data-sub="${esc(s.id)}" data-act="dp-arm" role="button" tabindex="0">
+      <i class="dot" style="background:${esc(color)}"></i><span class="tray-title">${parentHint(t, s, shown)}${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}</span>
       <small class="${overdue ? 'text-late' : ''}">${overdue ? '逾期' : minutes(t.id, s.id) ? esc(fmtDuration(minutes(t.id, s.id))) : ''}</small>
     </div>`;
   }).join('');
@@ -129,7 +131,9 @@ export function renderPlanner(main) {
   const dayIds = new Set(dayTasks.map((t) => t.id));
   const others = state.tasks.filter((t) => !t.archivedAt && !dayIds.has(t.id) && !isDone(t));
   const unplaced = dayTasks.filter((t) => !minutes(t.id, '') && !t.subtasks.some((s) => minutes(t.id, s.id))).length;
-  const planned = plannedMinutes(blocks);
+  const split = splitLeisure(blocks);
+  const planned = plannedMinutes(split.work); // leisure is scheduled, but not counted as work
+  const leisureMin = plannedMinutes(split.leisure);
 
   const prev = main.querySelector('.dp-scroll');
   if (prev && planner.renderedFor === iso) planner.scrollTop = prev.scrollTop;
@@ -175,10 +179,12 @@ export function renderPlanner(main) {
   const trayBody = (dayTasks.map((t) => trayRow(t, iso, today, minutes)).join('')
     || '<p class="tray-empty">這天沒有排定的任務。可以從下方挑一個，或新增自由時段。</p>') + unfiledSection + eventTrayHTML(events, iso);
 
+  // Work due on another day can be pulled in: closest deadlines first.
+  const byDeadline = [...others].sort((a, b) => (a.end || '9999').localeCompare(b.end || '9999') || a.order - b.order);
   const otherOptions = others.length
-    ? `<select class="field-select tray-select" data-ch="dp-other" aria-label="排入其他任務">
-        <option value="">排入其他任務…</option>
-        ${others.map((t) => `<option value="${esc(t.id)}">${esc(t.title) || '未命名任務'}</option>`).join('')}
+    ? `<select class="field-select tray-select" data-ch="dp-other" aria-label="從其他天拉進來">
+        <option value="">從其他天拉進來…</option>
+        ${byDeadline.map((t) => `<option value="${esc(t.id)}">${esc(t.title) || '未命名任務'}${t.end ? `（截止 ${esc(fmtMD(t.end))}）` : ''}</option>`).join('')}
       </select>`
     : '';
 
@@ -191,7 +197,7 @@ export function renderPlanner(main) {
           <label class="dp-date"><b>${m}/${d} 星期${WEEKDAYS[weekdayIdx(day)]}</b><input type="date" value="${esc(iso)}" data-ch="dp-date" aria-label="選擇日期"></label>
           <button type="button" class="btn-circle" data-act="dp-shift" data-n="1" aria-label="後一天">${icon.chevR}</button>
         </div>
-        <span class="dp-stats">已排 ${esc(fmtDuration(planned))}${unplaced ? `｜${unplaced} 件未排` : ''}</span>
+        <span class="dp-stats">已排 ${esc(fmtDuration(planned))}${unplaced ? `｜${unplaced} 件未排` : ''}${leisureMin ? `｜休閒 ${esc(fmtDuration(leisureMin))}` : ''}</span>
         ${gcalBarHTML()}
       </div>
     </div>`;
@@ -324,6 +330,83 @@ const updateBlock = (id, fn) => {
   });
 };
 
+/* ---------- Pulling another day's work into this day ----------
+   A task due later is split: today's part becomes a subtask dated today (under the task, or
+   under one of its first-level subtasks), lands on today's list and is ready to be placed on
+   the timeline. The task's deadline stays; its start moves up to today. */
+
+// `from` says which planner opened the panel: the day table arms the new subtask for its
+// timeline; the week planner lists it in its tray, to be dragged onto a day.
+let pulling = { from: 'day' };
+const pullDate = () => document.getElementById('pull-date')?.value || planDate();
+
+export function pullPanel(taskId, iso = planDate(), from = 'day') {
+  const t = getTask(taskId);
+  if (!t) return;
+  pulling = { from };
+  const color = taskColor(t) || FREE_BLOCK_COLOR;
+  const due = t.end ? `截止 ${fmtMD(t.end)} 星期${WEEKDAYS[weekdayIdx(toDay(t.end))]}` : '沒有截止日';
+  const groups = t.subtasks.filter((s) => !s.parent && !s.done && !s.repeat);
+  const under = groups.length
+    ? `<label class="row form-row"><span class="form-label">放在</span><select id="pull-under" class="field-select" aria-label="放在哪一層">
+        <option value="">任務底下（第一層）</option>
+        ${groups.map((s) => `<option value="${esc(s.id)}">「${esc(s.title || '未命名子任務')}」底下</option>`).join('')}
+      </select></label>`
+    : '';
+  const movable = t.subtasks.filter((s) => !s.done && !s.repeat && !hasChildren(t, s) && !(s.start === iso && s.end === iso));
+  const moveRows = movable.map((s) => `<div class="row form-row pull-move">
+      <span class="pull-move-title">${parentHint(t, s, null)}${esc(s.title || '未命名子任務')}<small>${esc(s.start || s.end ? fmtRange(s.start, s.end) : '沒有日期')}</small></span>
+      <button type="button" class="text-btn" data-act="dp-pull-move" data-id="${esc(t.id)}" data-sub="${esc(s.id)}">改到這天</button>
+    </div>`).join('');
+  openPanel('拉進其他天的任務', `
+    <div class="card pull-head"><i class="dot" style="background:${esc(color)}"></i><b>${esc(t.title || '未命名任務')}</b><span>${esc(due)}</span></div>
+    <h3 class="group-head in-sheet">這天要做的部分</h3>
+    <div class="card">
+      <div class="row form-row"><input id="pull-title" type="text" class="bare" placeholder="例如：寫 1-1 ～ 1-5" enterkeyhint="done" data-enter="dp-pull-new" data-id="${esc(t.id)}" aria-label="這天要做的部分" maxlength="300"></div>
+      <label class="row form-row"><span class="form-label">哪一天</span><input id="pull-date" type="date" class="field-date" value="${esc(iso)}" aria-label="拉到哪一天"></label>
+      ${under}
+      <button type="button" class="row form-row link-row" data-act="dp-pull-new" data-id="${esc(t.id)}">拉進這天</button>
+    </div>
+    <p class="group-foot">會變成這個任務的子任務，日期是選的那天，${from === 'week' ? '會出現在左欄，拖到那天的時間軸就排進時段' : '接著點時間表就能排進時段'}。任務的截止日不變。</p>
+    ${movable.length ? `<h3 class="group-head in-sheet">或把已有的子任務改到這天</h3><div class="card">${moveRows}</div>` : ''}
+    ${from === 'week' ? '' : `<div class="card"><button type="button" class="row form-row link-row" data-act="dp-pull-brush" data-id="${esc(t.id)}">只排時段，不新增子任務</button></div>`}`);
+  document.getElementById('pull-title')?.focus();
+}
+
+// Gives the day a subtask of `t`: armed for the day table's timeline, or left in the week tray.
+function pullIn(t, sub) {
+  closeSheet();
+  const [, m, d] = sub.start.split('-').map(Number);
+  if (pulling.from === 'week') {
+    requestRender();
+    toast(`已把「${sub.title || '未命名子任務'}」拉到 ${m}/${d}，從左欄拖到時間軸就能排進時段`);
+    return;
+  }
+  if (sub.start !== planDate()) focusDate.plan = sub.start;
+  planner.brush = { taskId: t.id, subId: sub.id };
+  requestRender();
+  toast(`已把「${sub.title || '未命名子任務'}」拉到 ${m}/${d}，點時間表就能排進時段`);
+}
+
+function pullNew(taskId) {
+  const t = getTask(taskId);
+  const title = document.getElementById('pull-title')?.value.trim();
+  if (!t) return;
+  if (!title) {
+    document.getElementById('pull-title')?.focus();
+    return;
+  }
+  const iso = pullDate();
+  const parent = document.getElementById('pull-under')?.value || '';
+  let sub = null;
+  commit(() => {
+    sub = insertSub(t, makeSub({ title, start: iso, end: iso, parent }));
+    fitParentToSubs(t);
+    touch(t);
+  });
+  pullIn(t, sub);
+}
+
 /* ---------- Actions ---------- */
 
 function fileBlockPanel(id) {
@@ -344,6 +427,25 @@ function fileBlockPanel(id) {
 }
 
 Object.assign(actions, {
+  'dp-pull-new': (el) => pullNew(el.dataset.id),
+  'dp-pull-move': (el) => {
+    const t = getTask(el.dataset.id);
+    const sub = t?.subtasks.find((x) => x.id === el.dataset.sub);
+    if (!sub) return;
+    const iso = pullDate();
+    commit(() => {
+      sub.start = iso;
+      sub.end = iso;
+      fitParentToSubs(t);
+      touch(t);
+    });
+    pullIn(t, sub);
+  },
+  'dp-pull-brush': (el) => {
+    closeSheet();
+    planner.brush = { taskId: el.dataset.id, subId: '' };
+    requestRender();
+  },
   'dp-open': (el) => openBlock(el.dataset.block),
   'dp-file': (el) => fileBlockPanel(el.dataset.block),
   'dp-file-to': (el) => {
@@ -434,8 +536,7 @@ Object.assign(actions, {
     if (!t) return;
     closeSheet();
     commit(() => {
-      setDone(t, true);
-      touch(t);
+      completeTask(t, true);
       b.done = true;
       b.updatedAt = Date.now();
     }, { undo: `已完成「${t.title || '未命名任務'}」` });
@@ -449,9 +550,9 @@ Object.assign(changes, {
     requestRender();
   },
   'dp-other': (el) => {
-    if (!el.value) return;
-    planner.brush = { taskId: el.value, subId: '' };
-    requestRender();
+    const id = el.value;
+    el.value = '';
+    if (id) pullPanel(id);
   },
   'bs-done': (el) => updateBlock(el.dataset.id, (b) => (b.done = el.checked)),
   'bs-time': (el) => {
@@ -481,6 +582,7 @@ Object.assign(inputs, {
 });
 
 Object.assign(enters, {
+  'dp-pull-new': (el) => pullNew(el.dataset.id),
   'dp-free': (el) => {
     const title = el.value.trim();
     if (!title) return;

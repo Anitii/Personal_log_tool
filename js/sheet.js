@@ -1,9 +1,9 @@
 // Task detail sheet: bottom sheet on phones, centered on tablets, inspector on desktop.
 import {
   STATUS, WEEKDAYS, clampSubsToParent, fitParentToSubs, fmtRange, isDone, makeSub, makeTask, newId, occursOn, percent, repeatLabel, setDone, statusOf,
-  subDoneOn, subStatusOf, todayStr, toggleSubOn,
+  subDoneOn, subStatusOf, todayStr, toggleSubOn, toggleSubDone, subChildren, orderSubs, insertSub, removeSub, leafSubs,
 } from './core.js';
-import { commit, deleteTask, getProject, getTask, state, touch } from './store.js';
+import { commit, completeTask, deleteTask, getProject, getTask, state, touch } from './store.js';
 import { actions, changes, colorRowHTML, enters, esc, icon, inputs } from './ui.js';
 import { offerFinish } from './views.js';
 import { driveIdFrom, fileBadge } from './project.js';
@@ -28,8 +28,14 @@ function save(fn) {
 
 function subsHTML(t) {
   const today = todayStr();
-  return t.subtasks.map((s, i) => {
+  return t.subtasks.map((s) => {
     const open = openSubs.has(s.id);
+    const child = !!s.parent;
+    const sibs = t.subtasks.filter((x) => x.parent === s.parent);
+    const i = sibs.indexOf(s);
+    const kids = child ? [] : subChildren(t, s.id);
+    const lastOfBlock = child ? t.subtasks[t.subtasks.indexOf(s) + 1]?.parent !== s.parent : !kids.length;
+    const parentId = child ? s.parent : s.id;
     const st = subStatusOf(s, today, t);
     // A repeating subtask's check here is today's, when it happens today.
     const daily = !!s.repeat && occursOn(s, today, t);
@@ -44,27 +50,49 @@ function subsHTML(t) {
     const every = s.repeat === 'every'
       ? `<label class="row form-row tight"><span class="form-label">每隔幾天</span><input type="number" min="1" max="365" inputmode="numeric" class="field-num" value="${s.repeatEvery}" data-ch="sheet-sub-every" ${sid}></label>`
       : '';
-    return `<div class="sub-edit ${done ? 'is-done' : ''}" data-sid="${esc(s.id)}">
+    // The add-a-child field opens under a first-level item's block (after its children).
+    const addChild = addChildFor === parentId && lastOfBlock
+      ? `<div class="row sub add-sub lvl2"><span class="add-mark">${icon.plus}</span>
+          <input id="sheet-child-add" type="text" class="bare" placeholder="新增下一層，按 Enter" enterkeyhint="done" data-enter="sheet-child-add" data-sid="${esc(parentId)}" aria-label="新增下一層子任務" maxlength="300"></div>`
+      : '';
+    return `<div class="sub-edit ${done ? 'is-done' : ''} ${child ? 'lvl2' : kids.length ? 'has-kids' : ''}" data-sid="${esc(s.id)}">
       <div class="row sub">
         <button type="button" class="check small ${done ? 'on' : ''}" data-act="sheet-sub-toggle" ${sid} ${daily ? `data-date="${today}"` : ''} role="checkbox" aria-checked="${done}" aria-label="${daily ? '完成今天的這一次' : '完成子任務'}"></button>
-        <input type="text" class="bare sub-title" value="${esc(s.title)}" placeholder="子任務名稱" data-in="sheet-sub-title" ${sid} aria-label="子任務名稱" maxlength="300">
-        <button type="button" class="date-chip btn-chip ${st === 'late' ? 'late' : ''}" data-act="sheet-sub-more" ${sid} aria-expanded="${open}">${esc(s.repeat ? repeatLabel(s) : fmtRange(s.start, s.end))}</button>
+        <input type="text" class="bare sub-title" value="${esc(s.title)}" placeholder="${child ? '下一層子任務' : '子任務名稱'}" data-in="sheet-sub-title" ${sid} aria-label="子任務名稱" maxlength="300">
+        ${child ? '' : `<button type="button" class="icon-btn sub-add-child" data-act="sheet-child-open" ${sid} aria-label="在「${esc(s.title)}」底下新增下一層" title="新增下一層">${icon.plus}</button>`}
+        <button type="button" class="date-chip btn-chip ${st === 'late' ? 'late' : ''}" data-act="sheet-sub-more" ${sid} aria-expanded="${open}">${esc(s.repeat ? repeatLabel(s) : s.start || s.end ? fmtRange(s.start, s.end) : child ? '同上層' : fmtRange(s.start, s.end))}</button>
       </div>
       ${open ? `<div class="sub-more">
         <label class="row form-row tight"><span class="form-label">開始</span><input type="date" class="field-date" value="${esc(s.start || '')}" data-ch="sheet-sub-start" data-sid="${esc(s.id)}"></label>
         <label class="row form-row tight"><span class="form-label">結束</span><input type="date" class="field-date" value="${esc(s.end || '')}" data-ch="sheet-sub-end" data-sid="${esc(s.id)}"></label>
-        <label class="row form-row tight"><span class="form-label">重複</span><select class="field-select" data-ch="sheet-sub-repeat" ${sid} aria-label="重複">${repeatOptions}</select></label>
+        ${child || kids.length ? '' : `<label class="row form-row tight"><span class="form-label">重複</span><select class="field-select" data-ch="sheet-sub-repeat" ${sid} aria-label="重複">${repeatOptions}</select></label>`}
         ${days}${every}
         ${s.repeat ? `<p class="form-hint sub-hint">只會出現在符合的日子，每一天分開打勾。${s.done ? '' : `<button type="button" class="text-btn" data-act="sheet-sub-end-series" ${sid}>整個結束</button>`}</p>` : ''}
         <div class="row form-row tight"><input type="text" class="bare" value="${esc(s.notes)}" placeholder="子任務備註" data-in="sheet-sub-notes" data-sid="${esc(s.id)}" aria-label="子任務備註"></div>
         <div class="sub-tools">
           <button type="button" class="icon-btn" data-act="sheet-sub-move" data-sid="${esc(s.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="上移">${icon.up}</button>
-          <button type="button" class="icon-btn" data-act="sheet-sub-move" data-sid="${esc(s.id)}" data-dir="1" ${i === t.subtasks.length - 1 ? 'disabled' : ''} aria-label="下移">${icon.down}</button>
-          <button type="button" class="icon-btn danger" data-act="sheet-sub-delete" data-sid="${esc(s.id)}" aria-label="刪除子任務">${icon.trash}</button>
+          <button type="button" class="icon-btn" data-act="sheet-sub-move" data-sid="${esc(s.id)}" data-dir="1" ${i === sibs.length - 1 ? 'disabled' : ''} aria-label="下移">${icon.down}</button>
+          <button type="button" class="icon-btn danger" data-act="sheet-sub-delete" data-sid="${esc(s.id)}" aria-label="${kids.length ? '刪除子任務和它的下一層' : '刪除子任務'}">${icon.trash}</button>
         </div>
       </div>` : ''}
-    </div>`;
+    </div>${addChild}`;
   }).join('');
+}
+
+// Which first-level subtask has its "add a child" field open.
+let addChildFor = '';
+
+// Swaps a subtask with its neighbour at the same level; a parent moves with its children.
+function moveSub(t, id, dir) {
+  const s = t.subtasks.find((x) => x.id === id);
+  if (!s) return;
+  const sibs = t.subtasks.filter((x) => x.parent === s.parent);
+  const i = sibs.indexOf(s);
+  const j = i + dir;
+  if (j < 0 || j >= sibs.length) return;
+  [sibs[i], sibs[j]] = [sibs[j], sibs[i]];
+  const others = t.subtasks.filter((x) => x.parent !== s.parent);
+  t.subtasks = orderSubs(s.parent ? [...others, ...sibs] : [...sibs, ...others]);
 }
 
 // Links and Google Drive files of a task, edited in place inside the sheet.
@@ -116,7 +144,8 @@ function refreshMeta() {
   root.querySelector('#sheet-pct').textContent = `${pct}%`;
   root.querySelector('#sheet-progress-hint').hidden = t.subtasks.length === 0;
   root.querySelector('#sheet-done').checked = isDone(t);
-  root.querySelector('#sheet-sub-count').textContent = t.subtasks.length ? `${t.subtasks.filter((s) => s.done).length}/${t.subtasks.length}` : '';
+  const leaves = leafSubs(t);
+  root.querySelector('#sheet-sub-count').textContent = leaves.length ? `${leaves.filter((s) => s.done).length}/${leaves.length}` : '';
   // Dates can change from a subtask edit; leave alone whichever field is being edited.
   for (const [sel, val] of [['#sheet-start', t.start], ['#sheet-end', t.end]]) {
     const input = root.querySelector(sel);
@@ -130,6 +159,7 @@ export function openTask(id, { isNew = false, focusSub } = {}) {
   current = { id, isNew };
   panelClose = null;
   openSubs.clear();
+  addChildFor = '';
   if (focusSub) openSubs.add(focusSub);
   const prioLabels = ['無', '低', '中', '高'];
   const projectOptions = ['<option value="">未分類</option>']
@@ -154,7 +184,9 @@ export function openTask(id, { isNew = false, focusSub } = {}) {
         <div class="row form-row"><span class="form-label">優先度</span>
           <div class="seg" role="group" aria-label="優先度">${prioLabels.map((l, i) =>
             `<button type="button" class="${t.priority === i ? 'on' : ''}" data-act="sheet-priority" data-v="${i}" aria-pressed="${t.priority === i}">${l}</button>`).join('')}</div></div>
+        <label class="row form-row"><span class="form-label">休閒</span><input type="checkbox" class="switch" data-ch="sheet-leisure" ${t.leisure ? 'checked' : ''} aria-describedby="leisure-hint"></label>
       </div>
+      <p class="group-foot" id="leisure-hint">休閒的任務照樣可以排進時間表，但不算進「已排」的工作時間和本週負荷。</p>
 
       <h3 class="group-head in-sheet">顏色</h3>
       <div class="card pad">${colorRowHTML({ value: t.color, target: 'task', id: t.id, auto: true })}</div>
@@ -299,7 +331,13 @@ Object.assign(actions, {
       createdAt: now,
       updatedAt: now,
     });
-    copy.subtasks.forEach((s) => (s.id = newId()));
+    // New ids for the copies, with second-level items pointing at their copied parents.
+    const ids = new Map(copy.subtasks.map((s) => [s.id, newId()]));
+    copy.subtasks.forEach((s) => {
+      s.id = ids.get(s.id);
+      if (s.parent) s.parent = ids.get(s.parent) || '';
+    });
+    copy.archivedAt = 0;
     commit((st) => st.tasks.push(copy), { undo: '已複製任務' });
     openTask(copy.id);
   },
@@ -321,7 +359,7 @@ Object.assign(actions, {
   'sheet-sub-toggle': (el) => {
     const s = findSub(el);
     if (!s) return;
-    save(() => (el.dataset.date ? toggleSubOn(s, el.dataset.date) : (s.done = !s.done)));
+    save((t) => toggleSubDone(t, s, el.dataset.date || null));
     renderSubs();
     offerFinish(task());
   },
@@ -347,18 +385,17 @@ Object.assign(actions, {
     renderSubs();
   },
   'sheet-sub-move': (el) => {
-    const dir = Number(el.dataset.dir);
-    save((t) => {
-      const i = t.subtasks.findIndex((s) => s.id === el.dataset.sid);
-      const j = i + dir;
-      if (i < 0 || j < 0 || j >= t.subtasks.length) return;
-      [t.subtasks[i], t.subtasks[j]] = [t.subtasks[j], t.subtasks[i]];
-    });
+    save((t) => moveSub(t, el.dataset.sid, Number(el.dataset.dir)));
     renderSubs();
   },
   'sheet-sub-delete': (el) => {
-    save((t) => (t.subtasks = t.subtasks.filter((s) => s.id !== el.dataset.sid)));
+    save((t) => removeSub(t, el.dataset.sid));
     renderSubs();
+  },
+  'sheet-child-open': (el) => {
+    addChildFor = addChildFor === el.dataset.sid ? '' : el.dataset.sid;
+    renderSubs();
+    document.getElementById('sheet-child-add')?.focus();
   },
 });
 
@@ -423,8 +460,9 @@ async function pickFromFolder() {
 }
 
 Object.assign(changes, {
+  'sheet-leisure': (el) => save((t) => (t.leisure = el.checked)),
   'sheet-done': (el) => {
-    save((t) => setDone(t, el.checked));
+    save((t) => completeTask(t, el.checked));
     renderSubs();
   },
   'sheet-project': (el) => save((t) => (t.projectId = el.value)),
@@ -497,6 +535,20 @@ Object.assign(enters, {
   'sheet-title-enter': (el) => {
     el.blur();
     if (current?.isNew) sheet().querySelector('#sheet-sub-add')?.focus();
+  },
+  'sheet-child-add': (el) => {
+    const title = el.value.trim();
+    if (!title) return;
+    el.value = '';
+    save((t) => {
+      const parent = t.subtasks.find((x) => x.id === el.dataset.sid);
+      if (!parent || parent.parent) return;
+      // A parent that repeated can't keep repeating once it has children: it becomes a group.
+      parent.repeat = '';
+      insertSub(t, makeSub({ title, parent: parent.id, start: parent.start || t.start, end: parent.end || t.end }));
+    });
+    renderSubs();
+    document.getElementById('sheet-child-add')?.focus();
   },
   'sheet-sub-add': (el) => {
     const title = el.value.trim();

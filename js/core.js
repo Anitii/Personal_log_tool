@@ -77,11 +77,99 @@ export function inkOn(hex) {
 
 /* ---------- Status and progress ---------- */
 
+/* ---------- Two levels of subtasks ----------
+   Subtasks live in one flat list. A second-level item names its first-level parent in
+   `parent`, and always sits right after it (and its earlier children): the list reads as the
+   outline it is. Only the bottom level counts toward progress. */
+
+export const subChildren = (task, subId) => task.subtasks.filter((x) => x.parent === subId);
+export const hasChildren = (task, sub) => !sub.parent && task.subtasks.some((x) => x.parent === sub.id);
+export const leafSubs = (task) => task.subtasks.filter((s) => !hasChildren(task, s));
+export const subParent = (task, sub) => (sub.parent ? task.subtasks.find((x) => x.id === sub.parent) || null : null);
+
+// Parents first, each followed by its children; children of missing parents become first-level.
+// Within each level, finished items come after open ones (keeping their order otherwise).
+const openFirst = (items) => [...items.filter((x) => !x.done), ...items.filter((x) => x.done)];
+export function orderSubs(list) {
+  const top = new Set(list.filter((x) => !x.parent).map((x) => x.id));
+  for (const x of list) if (x.parent && (!top.has(x.parent) || x.parent === x.id)) x.parent = '';
+  const out = [];
+  for (const x of openFirst(list.filter((y) => !y.parent))) {
+    out.push(x, ...openFirst(list.filter((c) => c.parent === x.id)));
+  }
+  return out;
+}
+
+// Adds a subtask at the end of its level: under `parent` (a first-level id) or at the bottom.
+export function insertSub(task, sub) {
+  if (!sub.parent) {
+    task.subtasks = orderSubs([...task.subtasks, sub]); // after the open ones, before the finished
+    return sub;
+  }
+  let at = task.subtasks.findIndex((x) => x.id === sub.parent);
+  if (at < 0) {
+    sub.parent = '';
+    task.subtasks.push(sub);
+    return sub;
+  }
+  while (task.subtasks[at + 1]?.parent === sub.parent) at += 1;
+  task.subtasks.splice(at + 1, 0, sub);
+  task.subtasks = orderSubs(task.subtasks);
+  return sub;
+}
+
+// Removes a subtask; a first-level one takes its children with it.
+export function removeSub(task, subId) {
+  task.subtasks = task.subtasks.filter((x) => x.id !== subId && x.parent !== subId);
+}
+
+// Finished subtasks move to the end of their siblings (a parent brings its children along).
+export function moveSubToEnd(task, sub) {
+  const block = sub.parent ? [sub] : [sub, ...subChildren(task, sub.id)];
+  const rest = task.subtasks.filter((x) => !block.includes(x));
+  if (!sub.parent) {
+    task.subtasks = [...rest, ...block];
+    return;
+  }
+  let at = rest.findIndex((x) => x.id === sub.parent);
+  while (rest[at + 1]?.parent === sub.parent) at += 1;
+  rest.splice(at + 1, 0, sub);
+  task.subtasks = rest;
+}
+
+// Checking a subtask off. Repeating ones are checked per day (`iso`); a first-level parent
+// checks or unchecks all of its children; a parent whose children are all done is done too.
+export function toggleSubDone(task, sub, iso = null) {
+  if (sub.repeat && iso && occursOn(sub, iso, task)) {
+    toggleSubOn(sub, iso);
+    return;
+  }
+  sub.done = !sub.done;
+  if (!sub.parent) {
+    for (const c of subChildren(task, sub.id)) {
+      c.done = sub.done;
+      if (!sub.done) c.doneDays = [];
+    }
+  } else {
+    const parent = subParent(task, sub);
+    if (parent) {
+      const all = subChildren(task, parent.id).every((c) => c.done);
+      if (parent.done !== all) {
+        parent.done = all;
+        if (all) moveSubToEnd(task, parent);
+      }
+    }
+  }
+  if (sub.done) moveSubToEnd(task, sub);
+  task.subtasks = orderSubs(task.subtasks); // an unchecked item rejoins the open ones
+}
+
 // A repeating subtask counts by the share of its days that were checked off.
 export function percent(task) {
-  if (task.subtasks?.length) {
-    const sum = task.subtasks.reduce((n, s) => n + subFraction(s, task), 0);
-    return Math.round((sum / task.subtasks.length) * 100);
+  const leaves = task.subtasks?.length ? leafSubs(task) : [];
+  if (leaves.length) {
+    const sum = leaves.reduce((n, s) => n + subFraction(s, task), 0);
+    return Math.round((sum / leaves.length) * 100);
   }
   return task.progress || 0;
 }
@@ -101,7 +189,7 @@ function statusFrom(done, start, end, today) {
 export const isDone = (task) => task.done === true;
 export const statusOf = (task, today) => statusFrom(isDone(task), task.start, task.end, today);
 // Every subtask checked while the task itself is still open: worth offering to finish it.
-export const allSubsDone = (task) => task.subtasks.length > 0 && task.subtasks.every((s) => subFraction(s, task) >= 1);
+export const allSubsDone = (task) => task.subtasks.length > 0 && leafSubs(task).every((s) => subFraction(s, task) >= 1);
 export const subStatusOf = (sub, today, task = null) =>
   statusFrom(sub.done || (!!sub.repeat && subFraction(sub, task) >= 1), sub.start, sub.end, today);
 
@@ -121,8 +209,9 @@ export function setDone(task, done) {
 export const REPEATS = { daily: '每天', weekly: '每週', every: '每隔幾天' };
 
 export function subRange(sub, task) {
-  const from = sub.start || task?.start;
-  const to = sub.end || task?.end;
+  const parent = task && sub.parent ? subParent(task, sub) : null;
+  const from = sub.start || parent?.start || task?.start;
+  const to = sub.end || parent?.end || task?.end;
   return from && to && to >= from ? { from, to } : null;
 }
 
@@ -187,8 +276,15 @@ export function subsForDay(task, iso, today, { withDone = false } = {}) {
 
 /* ---------- Keeping a task and its subtasks consistent ---------- */
 
-// A subtask dated outside its parent widens the parent.
+// A subtask dated outside its parent widens the parent (a second-level one widens its
+// first-level parent, when that has dates of its own).
 export function fitParentToSubs(task) {
+  for (const c of task.subtasks) {
+    const p = c.parent ? subParent(task, c) : null;
+    if (!p || !p.start || !p.end) continue;
+    if (c.start && c.start < p.start) p.start = c.start;
+    if (c.end && c.end > p.end) p.end = c.end;
+  }
   for (const s of task.subtasks) {
     if (s.start && (!task.start || s.start < task.start)) task.start = s.start;
     if (s.end && (!task.end || s.end > task.end)) task.end = s.end;
@@ -381,13 +477,13 @@ export function layoutWeek(tasks, monday) {
 export function makeTask(fields = {}) {
   const now = Date.now();
   return {
-    id: newId(), title: '', projectId: '', start: null, end: null, progress: 0, done: false, priority: 0,
+    id: newId(), title: '', projectId: '', start: null, end: null, progress: 0, done: false, priority: 0, leisure: false,
     notes: '', link: '', links: [], files: [], color: '', focusDays: [], archivedAt: 0, subtasks: [], order: now, createdAt: now, updatedAt: now, ...fields,
   };
 }
 
 export const makeSub = (fields = {}) => ({
-  id: newId(), title: '', start: null, end: null, done: false, notes: '', repeat: '', repeatDays: [], repeatEvery: 2, doneDays: [], ...fields,
+  id: newId(), title: '', start: null, end: null, done: false, notes: '', repeat: '', repeatDays: [], repeatEvery: 2, doneDays: [], parent: '', ...fields,
 });
 
 // Defaults carry timestamp 0 so a new device's first sync can never overwrite real edits.
@@ -479,6 +575,7 @@ export function normalize(raw) {
         progress: clamp(num(t.progress, 0), 0, 100),
         done: false, // set below, once the subtasks are in; kept here so keys keep makeTask's order
         priority: clamp(num(t.priority, 0), 0, 3),
+        leisure: t.leisure === true, // free time: listed and scheduled, but not counted as work
         notes: str(t.notes),
         link: '', // superseded by links; kept (as the first link) for older copies of the app
         links: Array.isArray(t.links) ? links(t.links) : httpUrl(t.link) ? [{ url: httpUrl(t.link), title: '' }] : [],
@@ -495,6 +592,7 @@ export function normalize(raw) {
                 : [],
               repeatEvery: clamp(Math.round(num(s.repeatEvery, 2)), 1, 365),
               doneDays: Array.isArray(s.doneDays) ? [...new Set(s.doneDays.filter(isDate))].sort().slice(-2000) : [],
+              parent: str(s.parent, 64),
             }))
           : [],
         order: num(t.order, now),
@@ -503,6 +601,7 @@ export function normalize(raw) {
         rawDone: t.done,
       })).map(({ rawDone, ...t }) => {
         // Data from before the explicit flag: what read as 100% then had been checked off.
+        t.subtasks = orderSubs(t.subtasks);
         t.done = typeof rawDone === 'boolean' ? rawDone : percent(t) >= 100;
         t.link = t.links[0]?.url || '';
         return t;
@@ -615,7 +714,7 @@ export function toCSV(state, today) {
   for (const t of [...state.tasks].sort((x, y) => x.order - y.order)) {
     lines.push([projectName(t.projectId), t.title, '', t.start, t.end, `${percent(t)}%`, STATUS[statusOf(t, today)].label, t.notes].map(q).join(','));
     for (const s of t.subtasks) {
-      lines.push([projectName(t.projectId), t.title, s.title + (s.repeat ? `（${repeatLabel(s)}）` : ''), s.start, s.end, `${Math.round(subFraction(s, t) * 100)}%`, STATUS[subStatusOf(s, today, t)].label, s.notes].map(q).join(','));
+      lines.push([projectName(t.projectId), t.title, (s.parent ? '└ ' : '') + s.title + (s.repeat ? `（${repeatLabel(s)}）` : ''), s.start, s.end, `${Math.round(subFraction(s, t) * 100)}%`, STATUS[subStatusOf(s, today, t)].label, s.notes].map(q).join(','));
     }
   }
   return '﻿' + lines.join('\r\n'); // BOM: lets Excel detect UTF-8

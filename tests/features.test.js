@@ -23,10 +23,12 @@ test('upgrading version 1 data keeps every task and only softens the old colors'
     deleted: { gone: 11 },
   };
   const s = normalize(JSON.parse(JSON.stringify(v1)));
-  const { color, focusDays, archivedAt, done, links, files, ...task } = s.tasks[0];
+  const { color, focusDays, archivedAt, done, links, files, leisure, ...task } = s.tasks[0];
+  assert.equal(leisure, false, 'old tasks are work, not leisure');
   assert.deepEqual(links, [{ url: 'https://example.com', title: '' }], 'the old single link becomes the first link');
   assert.deepEqual(files, []);
-  task.subtasks = task.subtasks.map(({ repeat, repeatDays, repeatEvery, doneDays, ...sub }) => {
+  task.subtasks = task.subtasks.map(({ repeat, repeatDays, repeatEvery, doneDays, parent, ...sub }) => {
+    assert.equal(parent, '', 'old subtasks are first-level');
     assert.equal(repeat, '', 'old subtasks do not repeat');
     assert.deepEqual(doneDays, []);
     return sub;
@@ -390,4 +392,43 @@ test('tasks hold several links and Drive files', () => {
   assert.equal(s.tasks[0].links.length, 1);
   assert.equal(s.tasks[0].files[0].name, '大綱');
   assert.equal(s.tasks[0].link, 'https://a.example', 'older copies of the app still see the first link');
+});
+
+
+test('two levels of subtasks: outline order, progress from the bottom level, check-off rules', async () => {
+  const { insertSub, toggleSubDone, removeSub, orderSubs, percent, hasChildren } = await import('../js/core.js');
+  const t = makeTask({ title: '資料結構作業', start: '2026-11-24', end: '2026-11-28' });
+  const ch1 = insertSub(t, makeSub({ title: '第 1 章' }));
+  const report = insertSub(t, makeSub({ title: '報告' }));
+  const a = insertSub(t, makeSub({ title: '1-1~1-5', parent: ch1.id }));
+  const b = insertSub(t, makeSub({ title: '1-6~1-10', parent: ch1.id }));
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['第 1 章', '1-1~1-5', '1-6~1-10', '報告'], 'children sit right after their parent');
+  assert.equal(hasChildren(t, ch1), true);
+  assert.equal(percent(t), 0);
+  toggleSubDone(t, a);
+  assert.equal(percent(t), 33, 'progress counts the three bottom-level items');
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['第 1 章', '1-6~1-10', '1-1~1-5', '報告'], 'a finished child moves to the end of its siblings');
+  toggleSubDone(t, b);
+  assert.equal(ch1.done, true, 'all children done makes the parent done');
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['報告', '第 1 章', '1-1~1-5', '1-6~1-10'], 'the finished parent moves to the end with its children, in the order they were finished');
+  toggleSubDone(t, ch1);
+  assert.equal(a.done || b.done, false, 'unchecking a parent unchecks its children');
+  removeSub(t, ch1.id);
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['報告'], 'removing a parent removes its children');
+  const messy = orderSubs([makeSub({ id: 'c', parent: 'p' }), makeSub({ id: 'p' }), makeSub({ id: 'x', parent: 'nope' })]);
+  assert.deepEqual(messy.map((x) => `${x.id}:${x.parent}`), ['p:', 'c:p', 'x:'], 'orphans become first-level, children follow parents');
+  assert.equal(report.parent, '');
+});
+
+test('finished subtasks always sit after open ones at their level, old data included', async () => {
+  const { toggleSubDone } = await import('../js/core.js');
+  const s = normalize({ version: 2, tasks: [{ id: 't', title: 'x', subtasks: [
+    { id: 'a1', title: 'a', done: true }, { id: 'b1', title: 'b' }, { id: 'c1', title: 'c' },
+  ] }] });
+  const t = s.tasks[0];
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['b', 'c', 'a'], 'a finished item from before moves after the open ones');
+  toggleSubDone(t, t.subtasks.find((x) => x.title === 'a'));
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['b', 'c', 'a'], 'unchecked, it rejoins the open ones (at their end)');
+  toggleSubDone(t, t.subtasks.find((x) => x.title === 'b'));
+  assert.deepEqual(t.subtasks.map((x) => x.title), ['c', 'a', 'b']);
 });

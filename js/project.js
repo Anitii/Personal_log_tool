@@ -6,7 +6,7 @@ import {
 } from './core.js';
 import { addTask, commit, getProject, prefs, setPref, state } from './store.js';
 import { actions, changes, colorRowHTML, enters, esc, icon, inputs, toast } from './ui.js';
-import { taskRow } from './views.js';
+import { TASK_COLS_HEAD, taskLine } from './views.js';
 import { openTask } from './sheet.js';
 import { gcalConnected, googleCall, isOutdatedScript } from './gcal.js';
 
@@ -250,9 +250,10 @@ function tasksHTML(p, tasks, today) {
   const sorted = [...tasks].sort((a, b) => RANK[statusOf(a, today)] - RANK[statusOf(b, today)] || a.order - b.order);
   const open = sorted.filter((t) => !isDone(t));
   const done = sorted.filter(isDone);
-  const rows = open.map((t) => taskRow(t, today)).join('');
-  const doneRows = prefs.projectShowDone ? done.map((t) => taskRow(t, today)).join('') : '';
-  return `<section class="group"><h2 class="group-head">任務<span class="group-count">${open.length}</span></h2>
+  const rows = open.map((t) => taskLine(t, today)).join('');
+  const doneRows = prefs.projectShowDone ? done.map((t) => taskLine(t, today)).join('') : '';
+  return `<section class="group tl-wrap"><h2 class="group-head">任務<span class="group-count">${open.length}</span></h2>
+    ${rows ? TASK_COLS_HEAD : ''}
     <div class="card">${rows || '<p class="pj-empty">還沒有進行中的任務。</p>'}
       <div class="row form-row"><span class="add-mark">${icon.plus}</span>
         <input type="text" class="bare" placeholder="新增任務到「${esc(p.name)}」，按 Enter" enterkeyhint="done" data-enter="pj-task-add" data-keep="pj-task-add" aria-label="新增任務" maxlength="300"></div>

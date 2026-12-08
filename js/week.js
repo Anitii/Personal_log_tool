@@ -6,10 +6,10 @@ import {
   isImportant, isSubOverdue, makeBlock, mondayOf, occursOn, percent, plannedMinutes, repeatLabel, subDoneOn, subsForDay, toDay, todayStr,
   weekNumber,
 } from './core.js';
-import { addTask, blockInfo, commit, focusDate, getTask, liveTasks, state, taskColor, prefs, setPref } from './store.js';
-import { actions, enters, esc, icon, resetters, resizers } from './ui.js';
-import { headerHTML, planSegHTML, shell } from './views.js';
-import { openBlock } from './planner.js';
+import { addTask, blockInfo, commit, focusDate, getTask, liveTasks, state, taskColor, prefs, setPref, splitLeisure } from './store.js';
+import { actions, changes, enters, esc, icon, resetters, resizers } from './ui.js';
+import { headerHTML, parentHint, planSegHTML, shell } from './views.js';
+import { openBlock, pullPanel } from './planner.js';
 import { gantt } from './gantt.js';
 import { gcalBarHTML, gcalDraggable, gcalEnsure, gcalEventsOn, gcalMove } from './gcal.js';
 
@@ -47,13 +47,14 @@ function itemHTML(t, iso, today) {
   const done = isDone(t);
   const late = !done && t.end < iso;
   const color = taskColor(t) || FREE_BLOCK_COLOR;
-  const subs = done ? [] : subsForDay(t, iso, today, { withDone: true });
+  const subs = done ? [] : subsForDay(t, iso, today);
+  const shown = new Set(subs.map((x) => x.id));
   const subRows = subs.map((s) => {
     const daily = !!s.repeat && occursOn(s, iso, t);
     const sDone = daily ? subDoneOn(s, iso) : s.done;
-    return `<div class="wk-item sub ${sDone ? 'is-done' : ''}" data-wk-drag data-id="${esc(t.id)}" data-sub="${esc(s.id)}">
+    return `<div class="wk-item sub ${s.parent ? 'lvl2' : ''} ${sDone ? 'is-done' : ''}" data-wk-drag data-id="${esc(t.id)}" data-sub="${esc(s.id)}">
       <button type="button" class="check small ${sDone ? 'on' : ''}" data-act="toggle-sub" data-id="${esc(t.id)}" data-sub="${esc(s.id)}" ${daily ? `data-date="${iso}"` : ''} role="checkbox" aria-checked="${sDone}" aria-label="完成：${esc(s.title)}"></button>
-      <button type="button" class="wk-item-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}" ${s.repeat ? `title="${esc(repeatLabel(s))}"` : ''}>${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}${isSubOverdue(s, today) ? ' <span class="text-late">逾期</span>' : ''}</button>
+      <button type="button" class="wk-item-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}" ${s.repeat ? `title="${esc(repeatLabel(s))}"` : ''}>${parentHint(t, s, shown)}${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}${isSubOverdue(s, today) ? ' <span class="text-late">逾期</span>' : ''}</button>
     </div>`;
   }).join('');
   return `<li class="wk-task">
@@ -95,6 +96,61 @@ function eventBlockHTML(e, iso, lane, lanes, h) {
 const allDayHTML = (e, iso) => `<li class="wk-task"><div class="wk-item gev-item" data-act="gev-open" data-gev="${esc(e.key)}" data-date="${esc(iso)}" role="button" tabindex="0">
     <i class="gev-mark" style="background:${esc(e.color)}"></i><span class="wk-item-title">${esc(e.title) || '（沒有標題）'}</span></div></li>`;
 
+/* ---------- The week's task tray ----------
+   Like the day table's: this week's work (and anything overdue), closest deadline first, with
+   the open subtasks under each task. Rows drag onto any day's timeline. */
+
+function weekTrayHTML(days, today) {
+  const monday = days[0];
+  const sunday = days[6];
+  const minutes = new Map();
+  for (const iso of days) {
+    for (const b of blocksOn(state, iso)) {
+      if (!b.taskId) continue;
+      const key = `${b.taskId}|${b.subId}`;
+      minutes.set(key, (minutes.get(key) || 0) + (b.end - b.start));
+    }
+  }
+  const planned = (taskId, subId = '') => {
+    const m = minutes.get(`${taskId}|${subId}`) || 0;
+    return m ? fmtDuration(m) : '';
+  };
+  const inWeek = (t) => t.start && t.end && t.end >= t.start && ((t.start <= sunday && t.end >= monday) || t.end < today);
+  const tasks = liveTasks().filter((t) => !isDone(t) && inWeek(t))
+    .sort((a, b) => a.end.localeCompare(b.end) || a.order - b.order);
+  const rows = tasks.map((t) => {
+    const color = taskColor(t) || FREE_BLOCK_COLOR;
+    const late = t.end < today;
+    const subs = t.subtasks.filter((x) => !x.done && (x.repeat || !x.start || !x.end || (x.start <= sunday && x.end >= monday) || isSubOverdue(x, today)));
+    const shown = new Set(subs.map((x) => x.id));
+    const subRows = subs.map((x) => `<div class="wk-tray-row sub ${x.parent ? 'lvl2' : ''}" data-wk-drag data-id="${esc(t.id)}" data-sub="${esc(x.id)}">
+        <i class="dot" style="background:${esc(color)}"></i>
+        <button type="button" class="wk-tray-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(x.id)}">${parentHint(t, x, shown)}${x.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(x.title) || '<em>未命名子任務</em>'}</button>
+        <small class="${isSubOverdue(x, today) ? 'text-late' : ''}">${isSubOverdue(x, today) ? '逾期' : esc(planned(t.id, x.id) || (x.start ? fmtMD(x.start) : ''))}</small>
+      </div>`).join('');
+    return `<div class="wk-tray-row" data-wk-drag data-id="${esc(t.id)}">
+        <i class="dot" style="background:${esc(color)}"></i>
+        <button type="button" class="wk-tray-title" data-act="open-task" data-id="${esc(t.id)}">${esc(t.title) || '<em>未命名任務</em>'}</button>
+        <small class="${late ? 'text-late' : ''}">${late ? '逾期' : `截止 ${esc(fmtMD(t.end))}`}${planned(t.id) ? `｜${esc(planned(t.id))}` : ''}</small>
+      </div>${subRows}`;
+  }).join('');
+  const listed = new Set(tasks.map((t) => t.id));
+  const others = liveTasks().filter((t) => !isDone(t) && !listed.has(t.id))
+    .sort((a, b) => (a.end || '9999').localeCompare(b.end || '9999') || a.order - b.order);
+  const pull = others.length
+    ? `<select class="field-select tray-select" data-ch="wk-pull" aria-label="從其他天拉進來">
+        <option value="">從其他天拉進來…</option>
+        ${others.map((t) => `<option value="${esc(t.id)}">${esc(t.title) || '未命名任務'}${t.end ? `（截止 ${esc(fmtMD(t.end))}）` : ''}</option>`).join('')}
+      </select>`
+    : '';
+  return `<aside class="wk-tray card" aria-label="這週的任務">
+      <h2 class="tray-head">這週的任務</h2>
+      <div class="wk-tray-list">${rows || '<p class="tray-empty">這週沒有排定的任務。</p>'}</div>
+      ${pull ? `<div class="tray-foot">${pull}</div>` : ''}
+      <p class="wk-tray-hint">拖到某一天的時間軸就排進時段</p>
+    </aside>`;
+}
+
 export function renderWeek(main) {
   const today = todayStr();
   const monday = currentMonday();
@@ -115,7 +171,7 @@ export function renderWeek(main) {
   const cols = [];
   days.forEach((iso, i) => {
     const blocks = blocksOn(state, iso);
-    const planned = plannedMinutes(blocks);
+    const planned = plannedMinutes(splitLeisure(blocks).work); // leisure isn't work time
     weekPlanned += planned;
     const [, m, d] = iso.split('-').map(Number);
     heads.push(`<button type="button" class="wk-dayhead ${iso === today ? 'is-today' : ''} ${i >= 5 ? 'weekend' : ''}" data-act="go-day" data-date="${iso}" aria-label="開啟 ${iso} 的時間表">
@@ -155,7 +211,10 @@ export function renderWeek(main) {
 
   main.innerHTML = `<div class="wk-view">
     ${head}
-    <div class="wk-wrap"><div class="wk-card card">
+    <div class="wk-wrap" ${prefs.wkTrayW > 0 ? `style="--wk-tray-w:${Math.round(prefs.wkTrayW)}px"` : ''}>
+    ${weekTrayHTML(days, today)}
+    <div class="col-resizer wk-tray-resizer" data-resize="week-tray" title="拖曳調整左欄寬度，點兩下還原" aria-hidden="true"></div>
+    <div class="wk-card card">
       <div class="wk-scroll">
         <div class="wk-inner" style="--hh:${h}px">
           <div class="wk-head"><div class="wk-corner">W${weekNumber(monday, state.settings)}</div>${heads.join('')}</div>
@@ -182,6 +241,29 @@ export function renderWeek(main) {
     }
   }
 }
+
+/* ---------- The tray's width ---------- */
+
+resizers['week-tray'] = () => {
+  const wrap = document.querySelector('.wk-wrap');
+  const tray = wrap?.querySelector('.wk-tray');
+  if (!tray || innerWidth < 900) return null;
+  const start = tray.offsetWidth;
+  let w = start;
+  gantt.dragging = true;
+  return {
+    axis: 'x',
+    onMove: (d) => {
+      w = Math.min(Math.round(innerWidth * 0.45), Math.max(180, Math.round(start + d)));
+      wrap.style.setProperty('--wk-tray-w', `${w}px`);
+    },
+    onEnd: () => {
+      gantt.dragging = false;
+      setPref({ wkTrayW: w });
+    },
+  };
+};
+resetters['week-tray'] = () => setPref({ wkTrayW: null });
 
 /* ---------- The to-do area's height ---------- */
 
@@ -242,6 +324,17 @@ Object.assign(actions, {
     if (!at) return;
     const b = addBlock(at.date, at.minute, at.minute + TAP_MIN, null);
     openBlock(b.id, { isNew: true });
+  },
+});
+
+Object.assign(changes, {
+  'wk-pull': (el) => {
+    const id = el.value;
+    el.value = '';
+    if (!id) return;
+    const days = Array.from({ length: 7 }, (_, i) => fromDay(currentMonday() + i));
+    const today = todayStr();
+    pullPanel(id, days.includes(today) ? today : days[0], 'week');
   },
 });
 
@@ -320,7 +413,7 @@ function tick() {
   if (g.y > r.bottom - EDGE_ZONE) g.scroller.scrollTop += 8;
   else if (g.mode !== 'place' && g.y < document.querySelector('.wk-tasks').getBoundingClientRect().bottom + EDGE_ZONE) g.scroller.scrollTop -= 8;
   if (g.x > r.right - EDGE_ZONE) g.scroller.scrollLeft += 8;
-  else if (g.x < r.left + 60 + EDGE_ZONE) g.scroller.scrollLeft -= 8;
+  else if (g.x >= r.left && g.x < r.left + 60 + EDGE_ZONE) g.scroller.scrollLeft -= 8;
 
   const over = g.mode !== 'place' || overTimeline(g.x, g.y);
   const range = over ? rangeFor(g) : null;

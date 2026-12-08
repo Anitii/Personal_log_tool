@@ -2,7 +2,7 @@
 // bars are touched inside requestAnimationFrame and state changes once on release.
 import {
   STATUS, WEEKDAYS, clampSubsToParent, fitParentToSubs, fmtMD, fmtRange, fromDay, inkOn, isDone, isSubOverdue, mondayOf, occurrences, occursOn,
-  percent, repeatLabel, shiftTask, statusOf, subDoneOn, subStatusOf, subsForDay, tasksForDay, toDay, todayStr, weekNumber, weekdayIdx,
+  percent, repeatLabel, shiftTask, statusOf, subDoneOn, subStatusOf, subsForDay, tasksForDay, toDay, todayStr, weekNumber, weekdayIdx, orderSubs,
 } from './core.js';
 import { commit, getProject, getTask, prefs, savePrefs, setPref, state, touch, visibleTasks } from './store.js';
 import { onPinch } from './pinch.js';
@@ -167,7 +167,7 @@ function todayLayerHTML(items, todayIso, tw) {
   const tasks = tasksForDay(state, todayIso, todayIso).filter((t) => shown.has(t.id));
   const entries = [];
   for (const t of tasks) {
-    const subs = subsForDay(t, todayIso, todayIso, { withDone: true });
+    const subs = subsForDay(t, todayIso, todayIso); // finished ones leave the page
     if (subs.length) for (const s of subs) entries.push({ t, s });
     else if (!t.subtasks.length || t.end < todayIso) entries.push({ t, s: null });
   }
@@ -205,7 +205,7 @@ function todayLayerHTML(items, todayIso, tw) {
       <div class="g-label"><button type="button" class="check small ${done ? 'on' : ''}" data-act="toggle-sub" data-id="${esc(t.id)}" data-sub="${esc(s.id)}" ${daily ? `data-date="${todayIso}"` : ''} role="checkbox" aria-checked="${done}" aria-label="完成：${esc(s.title)}"></button>
         <button type="button" class="g-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}">
           <span class="g-name ${done ? 'struck' : ''}">${dot}${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}${late ? ' <span class="text-late">逾期</span>' : ''}</span>
-          <span class="g-meta">${esc(t.title || '未命名任務')}</span></button></div>
+          <span class="g-meta">${esc(t.title || '未命名任務')}${s.parent ? ` › ${esc(t.subtasks.find((x) => x.id === s.parent)?.title || '')}` : ''}</span></button></div>
       <div class="g-track" style="width:${tw}px">${track}</div>
     </div>`;
   }).join('');
@@ -335,16 +335,27 @@ export function renderGantt(main) {
         ${dated ? barHTML({ taskId: t.id, title: t.title, start: t.start, end: t.end, st, pct, range: fmtRange(t.start, t.end), colorStyle: barColorStyle(t) }) : `<span class="g-hint" style="left:${(today - r.start) * l.dayW + 6}px">${t.start || t.end ? '日期有誤，點此重設' : '點時間軸設定日期'}</span>`}
       </div>
     </div>`);
-    if (t.subtasks.length && !prefs.collapsed[t.id]) {
-      t.subtasks.forEach((s, si) => {
+    // Finished subtasks leave the chart; the task's panel still lists them, struck through.
+    const open = t.subtasks.filter((x) => !x.done);
+    if (open.length && !prefs.collapsed[t.id]) {
+      const tops = open.filter((x) => !x.parent);
+      const lastTop = tops[tops.length - 1]?.id;
+      open.forEach((s, si) => {
+        const child = !!s.parent;
+        // Tree lines: a first-level row ends its line if it is the last one; a second-level row
+        // carries its parent's line on (unless that parent is the last) and draws its own branch.
+        const lastHere = child ? open[si + 1]?.parent !== s.parent : s.id === lastTop;
+        const tree = child
+          ? `<span class="g-tree ${s.parent === lastTop ? 'gone' : 'pass'}" aria-hidden="true"></span><span class="g-tree lvl2" aria-hidden="true"></span>`
+          : '<span class="g-tree" aria-hidden="true"></span>';
         const sst = subStatusOf(s, todayIso, t);
         const late = isSubOverdue(s, todayIso);
         const sDated = s.start && s.end && s.end >= s.start;
-        const track = s.repeat
+        const track = s.repeat && !child
           ? repeatHTML(t, s, barColorStyle(t))
           : sDated ? barHTML({ taskId: t.id, subId: s.id, title: s.title, start: s.start, end: s.end, st: sst, pct: 0, isSub: true, range: fmtRange(s.start, s.end), colorStyle: barColorStyle(t) }) : '';
-        rows.push(`<div class="g-row is-sub ${si === t.subtasks.length - 1 ? 'is-last' : ''}" style="height:${SUB_H}px" data-parent="${esc(t.id)}" data-sub-row="${esc(s.id)}">
-          <div class="g-label sub-label">${gripHTML(`data-id="${esc(t.id)}" data-sub="${esc(s.id)}"`) || '<span class="g-grip-gap"></span>'}<span class="g-tree" aria-hidden="true"></span><button type="button" class="g-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}">
+        rows.push(`<div class="g-row is-sub ${child ? 'lvl2' : ''} ${lastHere ? 'is-last' : ''}" style="height:${SUB_H}px" data-parent="${esc(t.id)}" data-sub-row="${esc(s.id)}" data-subparent="${esc(s.parent)}">
+          <div class="g-label sub-label">${gripHTML(`data-id="${esc(t.id)}" data-sub="${esc(s.id)}"`) || '<span class="g-grip-gap"></span>'}${tree}<button type="button" class="g-title" data-act="open-task" data-id="${esc(t.id)}" data-focus-sub="${esc(s.id)}">
             <span class="g-name ${sst === 'done' ? 'struck' : ''}"><i class="sub-bullet ${sst === 'done' ? 'on' : ''}"></i>${s.repeat ? '<span class="repeat-mark">↻</span> ' : ''}${esc(s.title) || '<em>未命名子任務</em>'}${late ? ' <span class="text-late">逾期</span>' : ''}</span></button></div>
           <div class="g-track" style="width:${tw}px">${track}</div>
         </div>`);
@@ -769,9 +780,13 @@ function endReorder(apply) {
   if (!t) return;
   if (r.subId) {
     commit(() => {
-      const list = t.subtasks;
-      const [moved] = list.splice(r.from, 1);
-      list.splice(i > r.from ? i - 1 : i, 0, moved);
+      const s = t.subtasks.find((x) => x.id === r.subId);
+      if (!s) return;
+      const sibs = t.subtasks.filter((x) => x.parent === s.parent);
+      sibs.splice(sibs.indexOf(s), 1);
+      sibs.splice(i > r.from ? i - 1 : i, 0, s);
+      const others = t.subtasks.filter((x) => x.parent !== s.parent);
+      t.subtasks = orderSubs(s.parent ? [...others, ...sibs] : [...sibs, ...others]);
       touch(t);
     });
     return;
@@ -802,9 +817,18 @@ export function initGanttReorder() {
     let ends;
     let rowEls;
     if (subId) {
-      rows = [...body.querySelectorAll(`.g-row.is-sub[data-parent="${CSS.escape(taskId)}"]`)];
-      ends = rows.map((el) => offset(el) + el.offsetHeight);
-      rowEls = rows.filter((el) => el.dataset.subRow === subId);
+      const all = [...body.querySelectorAll(`.g-row.is-sub[data-parent="${CSS.escape(taskId)}"]`)];
+      const self = all.find((el) => el.dataset.subRow === subId);
+      const level = self?.dataset.subparent || '';
+      rows = all.filter((el) => (el.dataset.subparent || '') === level);
+      const blockEnd = (el) => {
+        // A first-level row's block runs through its children.
+        let last = el;
+        for (let k = all.indexOf(el) + 1; k < all.length && all[k].dataset.subparent === el.dataset.subRow; k++) last = all[k];
+        return offset(last) + last.offsetHeight;
+      };
+      ends = rows.map((el) => (level ? offset(el) + el.offsetHeight : blockEnd(el)));
+      rowEls = level ? [self] : all.filter((el) => el === self || el.dataset.subparent === subId);
     } else {
       rows = [...body.querySelectorAll('.g-row.is-task')];
       // A task's block runs to the next task: its subtasks travel with it.

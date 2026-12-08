@@ -38,7 +38,9 @@ function renderChrome() {
       <i class="dot" style="background:${esc(p.color)}"></i><span>${esc(p.name)}</span><small>${count}</small></button>`;
   }).join('');
   const orphan = state.tasks.filter((t) => !t.archivedAt && (!t.projectId || !getProject(t.projectId))).length;
-  sidebar.innerHTML = `<div class="brand"><span class="brand-mark">${icon.gantt}</span><b>日常甘特</b></div>
+  document.querySelector('.app').classList.toggle('side-mini', !!prefs.sideMini);
+  sidebar.innerHTML = `<div class="brand"><span class="brand-mark">${icon.gantt}</span><b>日常甘特</b>
+      <button type="button" class="side-toggle" data-act="side-toggle" aria-label="${prefs.sideMini ? '展開側邊欄' : '收合側邊欄'}" title="${prefs.sideMini ? '展開側邊欄' : '收合側邊欄'}">${icon.sidebar}</button></div>
     <nav class="side-nav" aria-label="主選單">${navButtons('side-item')}</nav>
     <div class="side-section"><h2>專案</h2>${projects}
       ${orphan ? `<button type="button" class="side-project ${prefs.project === '__none' ? 'on' : ''}" data-act="side-project" data-id="__none"><i class="dot none"></i><span>未分類</span><small>${orphan}</small></button>` : ''}
@@ -140,6 +142,7 @@ Object.assign(actions, {
       schedule();
     }
   },
+  'side-toggle': () => setPref({ sideMini: !prefs.sideMini }),
   'side-project': (el) => {
     const id = el.dataset.id;
     if (id !== '__none') {
