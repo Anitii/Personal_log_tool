@@ -226,6 +226,14 @@ function fileInfo(f) {
 function doGet() {
   return ContentService.createTextOutput('日常甘特的 Google 日曆連線正在運作。');
 }
+
+// 第一次使用雲端硬碟功能前，在上方選「authorize」按「執行」，允許權限即可（只需要一次）。
+function authorize() {
+  DriveApp.getRootFolder().getName();
+  DocumentApp.getActiveDocument();
+  SpreadsheetApp.getActiveSpreadsheet();
+  SlidesApp.getActivePresentation();
+}
 `;
 }
 
@@ -291,6 +299,8 @@ export function disconnect() {
 // Drive requests with "unknown action" and has to be updated (see projectScriptOutdated).
 export const SCRIPT_VERSION = 2;
 export const isOutdatedScript = (err) => /unknown action/i.test(err?.detail || err?.message || '');
+// The script runs, but Google hasn't been allowed the Drive / Docs / Sheets / Slides access yet.
+export const needsDriveGrant = (err) => /權限|permission/i.test(err?.detail || err?.message || '');
 
 // For other modules (the project page's Drive panel) to reach the same script.
 export const googleCall = (action, params) => call(action, params);
@@ -314,7 +324,8 @@ async function call(action, params = {}) {
   }
   if (!out.ok) {
     const err = new Error(out.error || `Apps Script ${out.status}`);
-    err.status = out.status || 500;
+    // Drive says a missing file is an "invalid ID"; treat it as not found.
+    err.status = /ID 無效|invalid id|not found/i.test(out.error || '') ? 404 : out.status || 500;
     err.detail = out.error || '';
     throw err;
   }

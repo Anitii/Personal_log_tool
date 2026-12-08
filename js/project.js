@@ -8,7 +8,7 @@ import { addTask, commit, getProject, prefs, setPref, state } from './store.js';
 import { actions, changes, colorRowHTML, enters, esc, icon, inputs, toast } from './ui.js';
 import { TASK_COLS_HEAD, taskLine } from './views.js';
 import { openTask } from './sheet.js';
-import { gcalConnected, googleCall, isOutdatedScript } from './gcal.js';
+import { gcalConnected, googleCall, isOutdatedScript, needsDriveGrant } from './gcal.js';
 
 let requestRender = () => {};
 export const setProjectRender = (fn) => (requestRender = fn);
@@ -86,7 +86,9 @@ async function loadFiles(p, { force = false } = {}) {
   } catch (err) {
     drive.files = [];
     drive.outdated = isOutdatedScript(err);
-    drive.error = drive.outdated ? '' : err.status === 404 ? '找不到這個資料夾，可能已被刪除或沒有權限' : '暫時無法讀取 Drive';
+    drive.error = drive.outdated ? ''
+      : needsDriveGrant(err) ? '還沒允許雲端硬碟權限：到 Apps Script 上方選「authorize」按「執行」，允許全部權限'
+        : err.status === 404 ? '找不到這個資料夾，可能已被刪除或沒有權限' : '暫時無法讀取 Drive';
   } finally {
     drive.loading = false;
     requestRender();
