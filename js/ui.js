@@ -6,6 +6,8 @@ export const esc = (s) =>
 
 // One document-level listener per event type; views declare handlers by name.
 export const actions = {}; // data-act   → click
+// Which release is running (from the offline cache's name), shown in Settings.
+export const appInfo = { version: '' };
 export const inputs = {}; //  data-in    → input
 export const changes = {}; // data-ch    → change
 export const enters = {}; //  data-enter → Enter key

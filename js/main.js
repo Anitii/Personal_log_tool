@@ -3,7 +3,7 @@ import { getProject, prefs, requestPersistentStorage, setPref, state, subscribe 
 import { gantt, initGanttDrag, initGanttReorder, renderGantt, setGanttRender, shouldSuppressClick } from './gantt.js';
 import { initSheet } from './sheet.js';
 import { initSync, onSyncStatus, syncStatus } from './sync.js';
-import { actions, esc, icon, initDelegation, initResizers, toast } from './ui.js';
+import { actions, appInfo, esc, icon, initDelegation, initResizers, toast } from './ui.js';
 import { applyStatusColors, applyTheme, refreshSyncLine, renderSettings, renderTasks, renderToday, setRerender, shell } from './views.js';
 import { initPlannerGestures, planToday, plannerSuppressClick, renderPlanner, setPlannerRender } from './planner.js';
 import { calendarToday, renderCalendar, setCalendarRender } from './calendar.js';
@@ -230,11 +230,87 @@ function init() {
   if ('serviceWorker' in navigator && location.hostname !== 'localhost') {
     let hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController) toast('新版本已就緒', () => location.reload(), '重新整理');
+      readVersion();
+      if (updating) {
+        location.reload();
+        return;
+      }
+      if (hadController) {
+        stale = true; // this page still runs the previous release
+        toast('新版本已就緒', () => location.reload(), '重新整理');
+      }
       hadController = true;
     });
     navigator.serviceWorker.register('./sw.js').catch(() => {});
+    // An app opened from the home screen is resumed, not reloaded: look for a new release
+    // every time it comes back to the front.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {});
+    });
+  }
+  readVersion();
+}
+
+/* ---------- Updates (there is no reload button in a home-screen app) ---------- */
+
+let updating = false;
+let stale = false;
+
+function readVersion() {
+  if (!window.caches) return;
+  caches.keys().then((keys) => {
+    const v = keys.find((k) => k.startsWith('daily-gantt-'))?.slice('daily-gantt-'.length) || '';
+    if (v !== appInfo.version) {
+      appInfo.version = v;
+      if (prefs.view === 'settings') schedule();
+    }
+  }).catch(() => {});
+}
+
+// Fetch every file past all caches, then load the page again. Saved data is untouched.
+async function reloadFresh() {
+  try {
+    for (const r of (await navigator.serviceWorker?.getRegistrations?.()) || []) await r.unregister();
+    for (const k of (await window.caches?.keys?.()) || []) if (k.startsWith('daily-gantt-')) await caches.delete(k);
+    const urls = ['./', 'index.html', 'css/app.css', 'js/main.js', ...[...document.querySelectorAll('link[rel="modulepreload"]')].map((l) => l.getAttribute('href'))];
+    await Promise.all(urls.map((u) => fetch(u, { cache: 'reload' }).catch(() => {})));
+  } finally {
+    location.reload();
   }
 }
+
+Object.assign(actions, {
+  'check-update': async () => {
+    if (stale) {
+      location.reload();
+      return;
+    }
+    const reg = await navigator.serviceWorker?.getRegistration?.();
+    if (!reg) {
+      location.reload();
+      return;
+    }
+    toast('正在檢查更新…');
+    updating = true;
+    try {
+      await reg.update();
+    } catch {
+      updating = false;
+      toast('目前離線，連上網路後再試一次');
+      return;
+    }
+    if (!reg.installing && !reg.waiting) {
+      updating = false;
+      toast(`已經是最新版本${appInfo.version ? `（${appInfo.version}）` : ''}`);
+      return;
+    }
+    toast('找到新版本，正在更新…');
+    setTimeout(() => location.reload(), 8000); // in case the switch-over is never announced
+  },
+  'force-reload': () => {
+    toast('正在重新下載…');
+    reloadFresh();
+  },
+});
 
 init();

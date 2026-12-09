@@ -11,7 +11,7 @@ import {
   visibleTasks, completeTask, splitLeisure,
 } from './store.js';
 import { connect, disconnect, syncNow, syncStatus } from './sync.js';
-import { actions, changes, colorRowHTML, download, enters, esc, icon, inputs, toast } from './ui.js';
+import { actions, appInfo, changes, colorRowHTML, download, enters, esc, icon, inputs, toast } from './ui.js';
 import { openTask } from './sheet.js';
 import { gcal, gcalCalendars, gcalConnected, gcalTarget } from './gcal.js';
 
@@ -550,6 +550,12 @@ export function renderSettings() {
       <p class="group-foot">行程會出現在日、週時間表和月曆上，點一下可以修改，拖曳可以改時間。透過你自己帳號裡的 Apps Script 連線，完全免費，不需要每小時重新登入。
       程式碼裡有一組只有這個工具知道的密碼，請不要分享。要在其他裝置使用，在已連結的裝置按「複製其他裝置用的連結碼」，貼到另一台裝置的同一個欄位。</p>
     </section>
+
+    <section class="group"><h2 class="group-head">更新</h2><div class="card">
+      <div class="row form-row"><span class="form-label">目前版本</span><span class="form-value">${esc(appInfo.version || '—')}</span></div>
+      <button type="button" class="row form-row link-row" data-act="check-update">檢查更新</button>
+      <button type="button" class="row form-row link-row" data-act="force-reload">重新下載所有檔案</button>
+    </div><p class="group-foot">從主畫面開啟時沒有重新整理按鈕：按「檢查更新」，有新版本就會自動換上。畫面不對勁時可以用「重新下載所有檔案」，資料不會被刪除。</p></section>
 
     <section class="group"><h2 class="group-head">資料</h2><div class="card">
       <button type="button" class="row form-row link-row" data-act="import-xlsx">匯入 Excel 甘特圖</button>
